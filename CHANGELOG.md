@@ -5,6 +5,12 @@ All notable changes to xz-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## [0.1.1] — 2026-11-29
+
+### Changed
+
+- `xzcheck.crc64_update` and `xzcheck.crc64` call `crc.crc64_xz()` of crc-nv 0.2.0, whose fold reads a 256-entry table, in place of the bitwise fold. No signature and no answer changed; `crc64_table_entry` and `XZ_CRC64_POLY` stay. The dependency is `crc-nv = "^0.2.0"` and the `novo` floor is `>= 0.26.3`.
+
 ## [0.1.0] — 2026-10-13
 
 **Every body, and both directions checked against the real `xz`.** The

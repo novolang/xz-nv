@@ -104,7 +104,7 @@ novo test --isolate tests/xzdec_tests.nv
 | `xzlzma2` | The chunk layer: control bytes, the four resets, and a decoder over the caller's dictionary and probability array. |
 | `xzlzma` | LZMA1: the properties byte, the twelve-state machine, the length and distance codes, the four rep distances, and the legacy `.lzma` container. |
 | `xzrange` | The binary range decoder, as two integers and a caller's probability array. |
-| `xzcheck` | The four integrity checks, and CRC-64/XZ, which no package on this registry published. |
+| `xzcheck` | The four integrity checks, over crc-nv's CRC-32 and CRC-64/XZ and crypto-nv's SHA-256. |
 | `xzvli` | The variable-length integer every size field is, and the four-byte padding rule. |
 | `xzerror` | `XzFault` with the block, layer and byte offset it happened at, and the four questions `is_corrupt`, `is_incomplete`, `is_limit` and `is_unsupported`. |
 
@@ -258,8 +258,7 @@ written in 16 MiB blocks can be decoded from any of them.
 - [flate-nv](https://novo-lang.org/packages/flate-nv) is DEFLATE, gzip and
   zlib.
 - [crc-nv](https://novo-lang.org/packages/crc-nv) supplies the CRC-32 this
-  format checksums its headers with. Its CRC-64 row does not exist, so
-  `xzcheck` owns CRC-64/XZ.
+  format checksums its headers with and the CRC-64/XZ of the CRC-64 check.
 - [crypto-nv](https://novo-lang.org/packages/crypto-nv) supplies the SHA-256 an
   `.xz` block may carry as its check.
 

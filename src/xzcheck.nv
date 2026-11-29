@@ -18,16 +18,15 @@
 // implementation is worth taking, and a dependency on four unimplemented
 // interfaces is a closure a consumer pays for and cannot use.
 //
-// `crc.crc32()` is the algorithm value, fed and finished as a running
+// `crcnv.crc32()` is the algorithm value, fed and finished as a running
 // `Int`; `hashing.sha256` is the digest.  Both are taken by name here
 // rather than reimplemented.
 //
-// THE FOURTH IS THIS PACKAGE'S.  CRC-64/XZ is the ECMA-182 polynomial
+// THE FOURTH IS CRC-NV'S TOO.  CRC-64/XZ is the ECMA-182 polynomial
 // `0x42F0E1EBA9EA3693`, reflected, initialised and finalised with all
-// ones.  crc-nv 0.1.4 publishes no 64-bit algorithm at all, so it is
-// six functions here and a check value asserted against the catalogue,
-// with the module comment saying why rather than leaving the next
-// reader to wonder.
+// ones, and is `crc.crc64_xz()` in crc-nv 0.2.0.  The functions here
+// name the parts of it a decoder uses, and the check value is asserted
+// against the catalogue.
 //
 // AN UNSUPPORTED CHECK IS NOT A CORRUPT FILE.  The format reserves
 // sixteen check types and defines four; a newer encoder may write one
@@ -36,7 +35,7 @@
 // SKIP a check it cannot verify and still find the next block.
 
 use xzerror
-use crc
+use crc as crcnv
 use hashing
 
 // The check type for no check at all: 0x00.
@@ -181,7 +180,7 @@ pub fn start(check: Int) -> Result<XzCheck, XzFault> []
                                  xzerror.here(-1, -1, xzerror.XZ_LAYER_CHECK)))
     let fresh = match check
         XZ_CHECK_CRC32 =>
-            let algo = crc.crc32()
+            let algo = crcnv.crc32()
             XzCheck { kind: check, crc: algo.start(), digest: bytes.zeros(0), fed: 0 }
         XZ_CHECK_CRC64 =>
             XzCheck { kind: check, crc: crc64_init(), digest: bytes.zeros(0), fed: 0 }
@@ -207,7 +206,7 @@ pub fn start(check: Int) -> Result<XzCheck, XzFault> []
 pub fn update(s: XzCheck, src: Bytes, off: Int, n: Int) -> XzCheck []
     match s.kind
         XZ_CHECK_CRC32  =>
-            let algo = crc.crc32()
+            let algo = crcnv.crc32()
             XzCheck { kind: s.kind, crc: algo.update_range(s.crc, src, off, n),
                       digest: s.digest, fed: s.fed + n }
         XZ_CHECK_CRC64  =>
@@ -244,7 +243,7 @@ pub fn finish(s: XzCheck) -> Bytes []
     match s.kind
         XZ_CHECK_NONE  => bytes.zeros(0)
         XZ_CHECK_CRC32 =>
-            let algo = crc.crc32()
+            let algo = crcnv.crc32()
             var out32 = bytes.zeros(4)
             bytes.set_u32_le(out32, 0, algo.finish(s.crc))
             out32
@@ -332,14 +331,7 @@ pub fn crc64_init() -> Int []
 //     println("${xzcheck.crc64_update(xzcheck.crc64_init(), s, 0, 9)}")
 // ```
 pub fn crc64_update(crc: Int, src: Bytes, off: Int, n: Int) -> Int []
-    var running = crc
-    for i in off..off + n
-        // The reflected algorithm: the low byte selects the entry and
-        // the register shifts right into it.  `>>>` and not `>>`,
-        // because the register is a bit pattern that has no sign.
-        let index = (running ^ (bytes.byte_at(src, i) ?? 0)) & 0xFF
-        running = crc64_table_entry(index) ^ (running >>> 8)
-    running
+    crcnv.crc64_xz().update_range(crc, src, off, n)
 
 // Finish a CRC-64/XZ register: complement it.
 //
@@ -362,7 +354,7 @@ pub fn crc64_finish(crc: Int) -> Int []
 //     println("${xzcheck.crc64(bytes.from_str("123456789"))}")
 // ```
 pub fn crc64(data: Bytes) -> Int []
-    crc64_finish(crc64_update(crc64_init(), data, 0, bytes.len(data)))
+    crcnv.crc64_xz().checksum(data)
 
 // One entry of the 256-entry CRC-64/XZ table.
 //
