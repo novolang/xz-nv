@@ -5,6 +5,12 @@ All notable changes to xz-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-12-02
+
+### Changed
+
+- `xzdec` takes the larger of two sizes with `math.max`; the private `max_int` is gone. No signature and no answer changed.
+
 ## [0.1.1] — 2026-11-29
 
 ### Changed

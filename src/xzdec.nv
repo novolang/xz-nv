@@ -352,13 +352,6 @@ fn block_header_step(d: XzDecoder) -> (XzDecoder, Bytes, Bool) []
 // 2 MiB of output behind a header of at least three bytes.
 const XZ_EXPANSION_MAX = 699051
 
-// The larger of two Ints.
-fn max_int(a: Int, b: Int) -> Int
-    if a > b
-        a
-    else
-        b
-
 // The buffer to reserve for a block whose header declares `declared`
 // output bytes, given the `floor` its dictionary already needs.
 //
@@ -371,7 +364,7 @@ fn declared_reservation(floor: Int, declared: Int, dict_limit: Int) -> Int
     if declared <= floor
         return floor
     if dict_limit >= 0 and declared > dict_limit
-        return max_int(floor, dict_limit)
+        return math.max(floor, dict_limit)
     declared
 
 // A reservation held to what is left of the caller's output limit.  The
@@ -1291,7 +1284,7 @@ fn decode_one_block(data: Bytes, start: Int, h: XzBlockHeader,
         // held to what the bytes behind it can expand to.
         let expansion = (bytes.len(data) - start + 1) * XZ_EXPANSION_MAX
         if want > expansion
-            want = max_int(floor, expansion)
+            want = math.max(floor, expansion)
     var size = want
     loop
         let lz = match xzlzma2.decoder(bytes.zeros(size), bytes.zeros(XZ_PROBS_BYTES))

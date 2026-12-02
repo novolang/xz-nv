@@ -1,6 +1,6 @@
 [package]
 name        = "xz-nv"
-version     = "0.1.1"
+version     = "0.1.2"
 description = "xz and LZMA2, decoder first, with nothing performed: a feed-and-drain decoder over the whole container — the stream header and footer with their duplicated flags, block headers and their optional binding sizes, the index that makes an .xz seekable, and CRC-32, CRC-64 and SHA-256 as the integrity checks — over LZMA2's chunk layer, LZMA1's range coder and twelve-state context model, the delta filter and all eight branch converters, and the legacy .lzma container read.  The dictionary and the probability array are the caller's, sized from the block header before anything is committed.  The encoder is single-threaded with a greedy match finder, and both the module comment and the README say so rather than implying otherwise."
 license     = "Apache-2.0"
 
