@@ -1,0 +1,105 @@
+// xzlimits.nv — what a decoder accepts from a stream before it answers
+// an error.
+//
+// An `.xz` or `.lzma` file comes from someone else, and a few bytes of
+// it can stand for a gigabyte of content.  `XzLimits` names the bounds a
+// decode holds a file to: the content it produces, the dictionary a
+// block may ask for, and the number of streams in one file.  Every
+// decoding entry point takes one, through its `_with` form; the plain
+// forms use `default_limits()`.
+//
+// A limit is a number of bytes or a count, and `-1` turns it off.
+
+// The content a decode may produce, by default: 1 GiB.
+pub const XZ_OUTPUT_LIMIT_DEFAULT = 1073741824
+
+// The dictionary a block may ask for, by default: 64 MiB, what `xz -9`
+// writes.
+pub const XZ_DICT_LIMIT_DEFAULT = 67108864
+
+// The bounds a decode holds a file to.
+//
+// ```novo
+// use xzlimits
+//
+// fn main() [io]
+//     println("${xzlimits.default_limits().max_output_bytes}")    // 1073741824
+// ```
+pub struct XzLimits
+    // The most content bytes a decode may produce, across every block
+    // and every stream.  A block header that declares more is refused
+    // before the block is read, and a block that declares nothing is
+    // refused at the first chunk whose declared size would pass the
+    // limit.  Default 1 GiB.
+    max_output_bytes: Int
+    // The largest LZMA2 or LZMA dictionary a block or a `.lzma` header
+    // may ask for, in bytes.  Default 64 MiB.
+    max_dict_bytes: Int
+    // The most streams one file may hold.  Default `-1`, no limit: a
+    // stream costs at least 32 bytes of input and holds no memory after
+    // its footer.
+    max_streams: Int
+
+// The limits the plain entry points use.
+//
+// 1 GiB of content, a 64 MiB dictionary, and any number of streams.
+//
+// ```novo
+// use xzlimits
+//
+// fn main() [io]
+//     println("${xzlimits.default_limits().max_dict_bytes}")      // 67108864
+// ```
+pub fn default_limits() -> XzLimits []
+    XzLimits { max_output_bytes: XZ_OUTPUT_LIMIT_DEFAULT,
+               max_dict_bytes: XZ_DICT_LIMIT_DEFAULT, max_streams: -1 }
+
+// The limits with the content bound replaced.  `-1` turns it off.
+//
+// ```novo
+// use xzlimits
+//
+// fn main() [io]
+//     let l = xzlimits.with_output_limit(xzlimits.default_limits(), 4294967296)
+//     println("${l.max_output_bytes}")                             // 4294967296
+// ```
+pub fn with_output_limit(l: XzLimits, bytes_out: Int) -> XzLimits []
+    XzLimits { max_output_bytes: bytes_out, max_dict_bytes: l.max_dict_bytes,
+               max_streams: l.max_streams }
+
+// The limits with the dictionary bound replaced.  `-1` turns it off.
+//
+// ```novo
+// use xzlimits
+//
+// fn main() [io]
+//     let l = xzlimits.with_dict_limit(xzlimits.default_limits(), 8388608)
+//     println("${l.max_dict_bytes}")                               // 8388608
+// ```
+pub fn with_dict_limit(l: XzLimits, dict_bytes: Int) -> XzLimits []
+    XzLimits { max_output_bytes: l.max_output_bytes, max_dict_bytes: dict_bytes,
+               max_streams: l.max_streams }
+
+// The limits with the stream count bound replaced.  `-1` turns it off.
+//
+// ```novo
+// use xzlimits
+//
+// fn main() [io]
+//     let l = xzlimits.with_stream_limit(xzlimits.default_limits(), 1)
+//     println("${l.max_streams}")                                  // 1
+// ```
+pub fn with_stream_limit(l: XzLimits, streams: Int) -> XzLimits []
+    XzLimits { max_output_bytes: l.max_output_bytes, max_dict_bytes: l.max_dict_bytes,
+               max_streams: streams }
+
+// Whether `n` is past the limit `cap`, where `-1` means no limit.
+//
+// ```novo
+// use xzlimits
+//
+// fn main() [io]
+//     println("${xzlimits.is_over(11, 10)} ${xzlimits.is_over(11, -1)}")  // true false
+// ```
+pub fn is_over(n: Int, cap: Int) -> Bool []
+    cap >= 0 and n > cap

@@ -210,10 +210,16 @@ pub enum XzFaultKind
     // NOT corruption: it is what `finish` answers when the caller has
     // not fed the whole file yet.
     XzTruncated(need: Int)
-    // The decoder produced more content than the caller's output limit
-    // allowed, or a block asked for a dictionary larger than the
-    // caller's limit.  Carries both numbers.
+    // The content would pass the caller's output limit, or a block
+    // asked for a dictionary larger than the caller's limit.  Carries
+    // both numbers.  For the output, `wanted` is the content the decode
+    // would hold: a declared block size, or a chunk's declared size,
+    // added to what came before it.
     XzLimitReached(wanted: Int, allowed: Int)
+    // A file went past one of the `xzlimits.XzLimits` bounds other than
+    // the content and the dictionary.  `limit` names the field, for
+    // example `max_streams`, and `value` is what the file held.
+    XzTooLarge(limit: Str, value: Int)
     // A caller-supplied buffer was too small for what it was handed.
     XzBufferTooSmall(want: Int, have: Int)
     // A caller's parameter was outside the range the function
@@ -296,6 +302,7 @@ pub fn kind_name(k: XzFaultKind) -> Str []
         XzTrailingBytes(_)        => "trailing-bytes"
         XzTruncated(_)            => "truncated"
         XzLimitReached(_, _)      => "limit-reached"
+        XzTooLarge(_, _)          => "too-large"
         XzBufferTooSmall(_, _)    => "buffer-too-small"
         XzBadParameter(_)         => "bad-parameter"
         XzSourceFailed            => "source-failed"
@@ -305,7 +312,7 @@ pub fn kind_name(k: XzFaultKind) -> Str []
 //
 // Split out of `describe` so that the position — the same three numbers
 // for every kind — is written once rather than in each of the
-// twenty-six sentences.
+// twenty-seven sentences.
 fn reason(k: XzFaultKind) -> Str
     match k
         XzBadMagic                => "the stream does not begin with `FD 37 7A 58 5A 00`"
@@ -331,6 +338,7 @@ fn reason(k: XzFaultKind) -> Str
         XzTrailingBytes(at)       => "byte ${at} follows the last stream footer and is neither padding nor a stream header"
         XzTruncated(need)         => "the stream ended with ${need} more bytes needed to finish"
         XzLimitReached(w, a)      => "the decoder wanted ${w} and the limit allows ${a}"
+        XzTooLarge(l, v)          => "the file holds ${v} where the decoder's limit ${l} is lower"
         XzBufferTooSmall(w, h)    => "a buffer of ${h} bytes was handed ${w}"
         XzBadParameter(what)      => "a parameter is outside what the function allows: ${what}"
         XzSourceFailed            => "the source stream failed"
@@ -383,6 +391,7 @@ pub fn is_corrupt(k: XzFaultKind) -> Bool []
         XzUnsupportedFilter(_)    => false
         XzTruncated(_)            => false
         XzLimitReached(_, _)      => false
+        XzTooLarge(_, _)          => false
         XzBufferTooSmall(_, _)    => false
         XzBadParameter(_)         => false
         XzSourceFailed            => false
@@ -406,8 +415,8 @@ pub fn is_incomplete(k: XzFaultKind) -> Bool []
 // Whether the fault is a bound this program chose rather than anything
 // about the data.
 //
-// True for `XzLimitReached` and `XzBufferTooSmall`.  Both name a
-// number the caller can raise; neither says the file is bad.
+// True for `XzLimitReached`, `XzTooLarge` and `XzBufferTooSmall`.
+// Each names a number the caller can raise; none says the file is bad.
 //
 // ```novo
 // use xzerror
@@ -418,6 +427,7 @@ pub fn is_incomplete(k: XzFaultKind) -> Bool []
 pub fn is_limit(k: XzFaultKind) -> Bool []
     match k
         XzLimitReached(_, _)   => true
+        XzTooLarge(_, _)       => true
         XzBufferTooSmall(_, _) => true
         _                      => false
 

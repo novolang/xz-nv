@@ -5,6 +5,7 @@ use xzcheck
 use xzblock
 use xzfilter
 use xzdec
+use xzerror
 
 // Inputs whose declared sizes are larger than anything the bytes behind
 // them could produce.  The decoder reserves memory from a block header
@@ -26,17 +27,26 @@ fn hostile_block(uncompressed: Int) -> Bytes []
     xzstream.header_bytes(flags) + header
 
 @test
-fn test_a_declared_terabyte_does_not_reserve_a_terabyte_under_a_limit() [io]
+fn test_a_declared_terabyte_is_refused_under_a_limit() [io]
     let hostile = hostile_block(1099511627776)
     let (d, _) = xzdec.feed(xzdec.with_limit(xzdec.decoder(), 1024), hostile)
-    // Reaching this line is the assertion: the reservation used to abort
-    // the process.  The decoder is still waiting for the block body.
-    test.assert(xzdec.error(d) == None)
+    match xzdec.error(d)
+        Some(f) => test.assert(xzerror.kind_name(f.kind) == "limit-reached")
+        None    => test.fail("a block declaring a terabyte was accepted under a 1 KiB limit")
     test.assert(xzdec.total_in(d) == bytes.len(hostile))
 
 @test
-fn test_a_declared_terabyte_does_not_reserve_a_terabyte_under_the_default_limits() [io]
+fn test_a_declared_terabyte_is_refused_under_the_default_limits() [io]
     let (d, _) = xzdec.feed(xzdec.decoder(), hostile_block(1099511627776))
+    match xzdec.error(d)
+        Some(f) => test.assert(xzerror.is_limit(f.kind))
+        None    => test.fail("a block declaring a terabyte was accepted")
+
+@test
+fn test_a_declared_terabyte_is_held_without_a_reservation_when_the_limit_is_off() [io]
+    // With the limit off the declared size is believed only as far as
+    // the chunks bear it out: nothing is set aside for it.
+    let (d, _) = xzdec.feed(xzdec.with_limit(xzdec.decoder(), -1), hostile_block(1099511627776))
     test.assert(xzdec.error(d) == None)
 
 @test

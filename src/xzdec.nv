@@ -29,13 +29,13 @@
 // can raise the limit deliberately and retry rather than discovering
 // the demand as a failed allocation.
 //
-// THE OUTPUT LIMIT IS A SECOND, SEPARATE BOUND, and it is unbounded by
-// default.  An `.xz` file usually declares its uncompressed size — in
-// every block header that carries the field, and in every index record
-// — so a caller that wants to know before it decodes asks
-// `xzdec.index_of` and gets an answer without decompressing a byte.
-// That is a thing `.gz` cannot do and is the reason the bound can
-// safely default to off.
+// THE OUTPUT LIMIT IS A SECOND, SEPARATE BOUND, 1 GiB by default.  A
+// few hundred kilobytes of `.xz` can stand for gigabytes, so the
+// content is checked against the limit before memory is set aside for
+// it: a declared block size before the block is read, and each LZMA2
+// chunk's declared size before the chunk is decoded.  `XzLimits` names
+// both bounds and the stream count, and a `_with` form of each entry
+// point takes one.
 //
 // WHY `feed` DOES NOT RETURN A `Result`
 //
@@ -54,19 +54,20 @@
 //
 // A FILE IS A SEQUENCE OF STREAMS, AND THIS DECODER READS ALL OF THEM.
 //
-// ONE BLOCK IS DECODED WHOLE, and that is the one thing here that is
-// not incremental.  `.xz` does not require a block header to declare
-// its compressed size — `xz` itself does not — so the end of a block is
-// found by decoding its LZMA2 chunks until the end marker, and the
-// dictionary the chunks write into is also the block's output.  A block
-// is therefore held in memory, up to its own dictionary size; the
-// limit a caller sets is what bounds it.
+// ONE BLOCK IS HELD WHOLE, and that is the one thing here that is not
+// incremental.  The block's content is the buffer its LZMA2 chunks
+// write into, and its check and its filters run over all of it at the
+// end marker.  The buffer starts small and grows by doubling as the
+// chunks ask, so a block costs memory in proportion to its content and
+// never more than the output limit allows; a chunk is decoded once, and
+// its input is dropped when it is.
 
 use xzblock
 use xzcheck
 use xzerror
 use xzfilter
 use xzindex
+use xzlimits
 use xzlzma2
 use xzstream
 use xzvli
@@ -91,125 +92,84 @@ const STAGE_BETWEEN = 5
 // can ask for is `0x300 << 4` probabilities, and the rest of the model
 // — the length, distance and alignment coders — is a constant 14,134
 // entries at every legal `pb`.  That is 26,422 probabilities at two
-// bytes each, and it is allocated once per block rather than once per
-// chunk.
+// bytes each.  It is allocated once per decoder and handed from block
+// to block: the first chunk of a block resets every probability before
+// one is read.
 const XZ_PROBS_BYTES = 52844
 
-// The first output size a block's dictionary starts at when its header
-// declares no uncompressed size: 64 KiB.
+// The output buffer a block starts with: 4 KiB.
 //
-// A declared uncompressed size is used exactly, and a block that
-// declares none grows its dictionary by doubling — see
-// `restart_block`.  Without a floor the first doubling would be from
-// the dictionary window, which for a small file is a lot of allocation
-// for very little content.
-const XZ_DICT_BYTES_LEAST = 65536
+// The buffer grows as the chunks ask for room, so a block costs memory
+// in proportion to what it produces, not to the window or the size its
+// header names.  A small start keeps a file of many small blocks cheap.
+const XZ_BLOCK_BYTES_START = 4096
+
+// The room past a chunk's declared end that lets a symbol which writes
+// past it be seen as the size mismatch it is: the longest match.
+const XZ_MATCH_ROOM = 273
 
 // The fault for a decoder that has already given up.
 fn failed(d: XzDecoder, f: XzFault) -> XzDecoder
-    XzDecoder { layer: d.layer, stage: d.stage, stream: d.stream,
-                streams: d.streams, blocks: d.blocks,
-                read_records: d.read_records, consumed: d.consumed,
-                produced: d.produced, verified: d.verified,
-                dict_limit: d.dict_limit, limit: d.limit,
-                strict_check: d.strict_check, strict_tail: d.strict_tail,
-                failure: Some(f), pending: d.pending, block: d.block,
-                lzma2: d.lzma2, index_started: d.index_started }
+    XzDecoder { ...d, failure: Some(f) }
 
 // The same decoder somewhere else in the machine.
 fn moved_to(d: XzDecoder, stage: Int, layer: Int) -> XzDecoder
-    XzDecoder { layer: layer, stage: stage, stream: d.stream,
-                streams: d.streams, blocks: d.blocks,
-                read_records: d.read_records, consumed: d.consumed,
-                produced: d.produced, verified: d.verified,
-                dict_limit: d.dict_limit, limit: d.limit,
-                strict_check: d.strict_check, strict_tail: d.strict_tail,
-                failure: d.failure, pending: d.pending, block: d.block,
-                lzma2: d.lzma2, index_started: d.index_started }
+    XzDecoder { ...d, stage: stage, layer: layer }
 
-// The same decoder with the first `n` bytes of its input spent.
+// The same decoder with the next `n` bytes of its input spent.  Only
+// the cursor moves; `feed` drops the spent bytes when it adds the next
+// chunk.
 fn dropped(d: XzDecoder, n: Int) -> XzDecoder
-    XzDecoder { layer: d.layer, stage: d.stage, stream: d.stream,
-                streams: d.streams, blocks: d.blocks,
-                read_records: d.read_records, consumed: d.consumed,
-                produced: d.produced, verified: d.verified,
-                dict_limit: d.dict_limit, limit: d.limit,
-                strict_check: d.strict_check, strict_tail: d.strict_tail,
-                failure: d.failure,
-                pending: bytes.slice(d.pending, n, bytes.len(d.pending)),
-                block: d.block, lzma2: d.lzma2,
-                index_started: d.index_started }
+    XzDecoder { ...d, pos: d.pos + n }
 
 // The same decoder holding a different block body, or none.
 fn holding(d: XzDecoder, block: ?XzBlockHeader, lz: ?XzLzma2State) -> XzDecoder
-    XzDecoder { layer: d.layer, stage: d.stage, stream: d.stream,
-                streams: d.streams, blocks: d.blocks,
-                read_records: d.read_records, consumed: d.consumed,
-                produced: d.produced, verified: d.verified,
-                dict_limit: d.dict_limit, limit: d.limit,
-                strict_check: d.strict_check, strict_tail: d.strict_tail,
-                failure: d.failure, pending: d.pending, block: block,
-                lzma2: lz, index_started: d.index_started }
+    XzDecoder { ...d, block: block, lzma2: lz }
+
+// How many bytes of input the decoder holds and has not used.
+fn left(d: XzDecoder) -> Int
+    bytes.len(d.pending) - d.pos
+
+// The input byte `i` places past the cursor, or `-1` when it has not
+// arrived.
+fn ahead(d: XzDecoder, i: Int) -> Int
+    bytes.byte_at(d.pending, d.pos + i) ?? -1
 
 // The same decoder having counted more content out, more of it
 // verified, and one more block behind it.
 //
-// The record is appended to a COPY of the list rather than through the
-// one the caller holds: the decoder is a value, and a `feed` that grew
-// the list its caller still holds would be a decoder that changed
-// under the caller's feet.
-fn advanced(d: XzDecoder, produced: Int, verified: Int, blocks: Int,
-            record: ?XzIndexRecord) -> XzDecoder
-    var records = list.clone(d.read_records)
-    match record
-        Some(r) =>
-            records = list.push(records, r)
-        // cov: skip — `advanced`'s one caller passes the record it just made
-        None    => ()
-    XzDecoder { layer: d.layer, stage: d.stage, stream: d.stream,
-                streams: d.streams, blocks: d.blocks + blocks,
-                read_records: records, consumed: d.consumed,
-                produced: d.produced + produced,
-                verified: d.verified + verified, dict_limit: d.dict_limit,
-                limit: d.limit, strict_check: d.strict_check,
-                strict_tail: d.strict_tail, failure: d.failure,
-                pending: d.pending, block: d.block, lzma2: d.lzma2,
-                index_started: d.index_started }
+// The record is appended to the decoder's own list.  A decoder is
+// finished with once it has been fed, so no caller still reads the
+// list it held before.
+fn advanced(var d: XzDecoder, produced: Int, verified: Int, record: XzIndexRecord) -> XzDecoder
+    list.push(d.read_records, record)
+    XzDecoder { ...d, blocks: d.blocks + 1,
+                produced: d.produced + produced, verified: d.verified + verified,
+                index_body: d.index_body + vli_len(record.unpadded)
+                            + vli_len(record.uncompressed) }
 
-// The same decoder having taken in `n` more compressed bytes.
-fn took_in(d: XzDecoder, n: Int) -> XzDecoder
-    XzDecoder { layer: d.layer, stage: d.stage, stream: d.stream,
-                streams: d.streams, blocks: d.blocks,
-                read_records: d.read_records, consumed: d.consumed + n,
-                produced: d.produced, verified: d.verified,
-                dict_limit: d.dict_limit, limit: d.limit,
-                strict_check: d.strict_check, strict_tail: d.strict_tail,
-                failure: d.failure, pending: d.pending, block: d.block,
-                lzma2: d.lzma2, index_started: d.index_started }
-
-// The same decoder having finished one more stream.
-//
-// The header STAYS: `streams` counts what has been read, and a caller
-// that has decoded a whole file still wants to know what check type
-// verified it — which is the question `check_type` exists to answer
-// and the one a `none`-checked file makes worth asking.  A second
-// stream's header replaces it, so the answer is always about the most
-// recent one.
-fn stream_done(d: XzDecoder) -> XzDecoder
-    XzDecoder { layer: d.layer, stage: d.stage, stream: d.stream,
-                streams: d.streams + 1, blocks: d.blocks,
-                read_records: d.read_records, consumed: d.consumed,
-                produced: d.produced, verified: d.verified,
-                dict_limit: d.dict_limit, limit: d.limit,
-                strict_check: d.strict_check, strict_tail: d.strict_tail,
-                failure: d.failure, pending: d.pending, block: d.block,
-                lzma2: d.lzma2, index_started: d.index_started }
-
-// Every piece, in order, as one buffer.
-fn joined(parts: [Bytes]) -> Bytes
-    var out = bytes.zeros(0)
+// Every piece, in order, as one buffer, copied once.  A list with one
+// piece that is not empty answers that piece, uncopied.
+fn joined(var parts: [Bytes]) -> Bytes
+    var n = 0
+    var last = -1
+    var k = 0
     for p in parts
-        out = out + p
+        n = n + bytes.len(p)
+        if bytes.len(p) > 0
+            last = k
+        k = k + 1
+
+    if last < 0
+        return bytes.zeros(0)
+    if n == bytes.len(list.get(parts, last))
+        return list.get(parts, last)
+    var out = bytes.zeros(n)
+    var at = 0
+    for p in parts
+        bytes.copy_into(out, at, p, 0, bytes.len(p))
+        at = at + bytes.len(p)
+
     out
 
 // The fault for a caller's parameter this package refuses.
@@ -239,18 +199,15 @@ fn compression_filter(h: XzBlockHeader) -> XzFilter
 fn block_padding(header_bytes: Int, data_bytes: Int, check_bytes: Int) -> Int
     xzvli.padding_after(header_bytes + data_bytes + check_bytes)
 
-// How many bytes an index with these records occupies, padding and CRC
-// included.
+// How many bytes the index of the stream in progress occupies, padding
+// and CRC included.
 //
 // Computed from what the decoder read rather than from what the file
 // says, because it is the number that decides whether the index has
-// arrived yet: everything else about the index can be checked once it
-// is all there, but nothing can be checked until it is.
-fn index_bytes_for(records: [XzIndexRecord]) -> Int
-    var body = 1 + vli_len(list.len(records))
-    for r in records
-        body = body + vli_len(r.unpadded) + vli_len(r.uncompressed)
-    xzvli.round_up(body) + 4
+// arrived yet.  The records' share is kept as a running sum, so the
+// answer costs the same however many blocks the stream has.
+fn index_bytes_for(d: XzDecoder) -> Int
+    xzvli.round_up(1 + vli_len(list.len(d.read_records)) + d.index_body) + 4
 
 // How many bytes a value takes as a variable-length integer.
 fn vli_len(n: Int) -> Int
@@ -295,37 +252,32 @@ fn drain(d: XzDecoder) -> (XzDecoder, Bytes) []
         if let Some(_) = cur.failure
             going = false
         else
-            let (next, out, moved_on) = step(cur)
+            var (next, out, moved_on) = step(cur)
             cur = next
             if bytes.len(out) > 0
-                list.push(parts, bytes.clone(out))
+                list.push(parts, out)
             if not moved_on
                 going = false
-    (cur, joined(parts))
+
+    (cur, joined(var parts))
 
 // The twelve bytes a stream starts with.
 fn stream_header_step(d: XzDecoder) -> (XzDecoder, Bytes, Bool) []
-    if bytes.len(d.pending) < xzstream.XZ_HEADER_BYTES
+    if left(d) < xzstream.XZ_HEADER_BYTES
         return (d, bytes.zeros(0), false)
-    let head = bytes.slice(d.pending, 0, xzstream.XZ_HEADER_BYTES)
+    let head = bytes.slice(d.pending, d.pos, d.pos + xzstream.XZ_HEADER_BYTES)
     match xzstream.read_header(head)
         Err(f) => (failed(d, f), bytes.zeros(0), false)
         Ok(h)  =>
+            if xzlimits.is_over(d.streams + 1, d.limits.max_streams)
+                return (failed(d, xzerror.fault(XzTooLarge("max_streams", d.streams + 1),
+                                                at_stream(0))),
+                        bytes.zeros(0), false)
+
             // A new stream's blocks are its own: the records the last
             // stream's index was checked against are finished with.
-            let fresh = XzDecoder { layer: d.layer, stage: d.stage,
-                                    stream: Some(h), streams: d.streams,
-                                    blocks: d.blocks,
-                                    read_records: [], consumed: d.consumed,
-                                    produced: d.produced,
-                                    verified: d.verified,
-                                    dict_limit: d.dict_limit,
-                                    limit: d.limit,
-                                    strict_check: d.strict_check,
-                                    strict_tail: d.strict_tail,
-                                    failure: d.failure, pending: d.pending,
-                                    block: None, lzma2: None,
-                                    index_started: false }
+            let fresh = XzDecoder { ...d, stream: Some(h), read_records: [], index_body: 0,
+                                    block: None, lzma2: None, index_started: false }
             (dropped(moved_to(fresh, STAGE_BLOCK, xzerror.XZ_LAYER_BLOCK),
                      xzstream.XZ_HEADER_BYTES),
                      bytes.zeros(0), true)
@@ -333,7 +285,7 @@ fn stream_header_step(d: XzDecoder) -> (XzDecoder, Bytes, Bool) []
 // The block header at the front of the input, or the index indicator
 // that says there are no more blocks.
 fn block_header_step(d: XzDecoder) -> (XzDecoder, Bytes, Bool) []
-    let first = bytes.byte_at(d.pending, 0) ?? -1
+    let first = ahead(d, 0)
     if first < 0
         return (d, bytes.zeros(0), false)
     if first == xzblock.XZ_INDEX_INDICATOR
@@ -342,43 +294,19 @@ fn block_header_step(d: XzDecoder) -> (XzDecoder, Bytes, Bool) []
         // reports that the input has run out.
         return (moved_to(d, STAGE_INDEX, xzerror.XZ_LAYER_INDEX), bytes.zeros(0), true)
     let size = xzblock.header_size_from(first)
-    if bytes.len(d.pending) < size
+    if left(d) < size
         return (d, bytes.zeros(0), false)
-    match xzblock.read_header(d.pending, 0)
+    match xzblock.read_header(d.pending, d.pos)
         Err(f) => (failed(d, f), bytes.zeros(0), false)
-        Ok(h)  => open_block(dropped(d, size), h)
+        Ok(h)  => open_block(dropped(d, size), h, size)
 
-// The most one input byte can expand to: an LZMA2 chunk carries at most
-// 2 MiB of output behind a header of at least three bytes.
-const XZ_EXPANSION_MAX = 699051
-
-// The buffer to reserve for a block whose header declares `declared`
-// output bytes, given the `floor` its dictionary already needs.
+// The window a block's LZMA2 filter names, or the fault that refuses
+// it: a window past the caller's dictionary limit.
 //
-// A header is untrusted and is read before any byte of the block, so a
-// declared size is honoured up front only as far as the dictionary
-// limit allows.  A block that outgrows the reservation is decoded again
-// into a doubled buffer by `restart_block`, which costs a little time
-// and never more memory than the bytes actually produced.
-fn declared_reservation(floor: Int, declared: Int, dict_limit: Int) -> Int
-    if declared <= floor
-        return floor
-    if dict_limit >= 0 and declared > dict_limit
-        return math.max(floor, dict_limit)
-    declared
-
-// A reservation held to what is left of the caller's output limit.  The
-// buffer is the block's whole output, so it never needs more.
-fn within_output_limit(want: Int, remaining: Int) -> Int
-    if remaining < 1
-        return 1
-    if want > remaining
-        return remaining
-    want
-
-// Start decoding the body of a block whose header has been read and
-// dropped.
-fn open_block(d: XzDecoder, h: XzBlockHeader) -> (XzDecoder, Bytes, Bool) []
+// THE LIMIT IS A POLICY AND NOTHING ABOUT THE FILE: a block asking for
+// 4 GiB from a caller who budgeted 64 MiB is a good block meeting a
+// good bound, which is why it is `is_limit` and not `is_corrupt`.
+fn block_window(h: XzBlockHeader, dict_limit: Int, at: Int) -> Result<Int, XzFault> []
     let f = compression_filter(h)
     let byte = bytes.byte_at(f.props, 0) ?? -1
     let window = match xzfilter.lzma2_dictionary_bytes(byte)
@@ -387,109 +315,152 @@ fn open_block(d: XzDecoder, h: XzBlockHeader) -> (XzDecoder, Bytes, Bool) []
         Err(_) => 0
     if window <= 0
         // cov: skip — `lzma2_dictionary_bytes` refuses the byte the chain check already refused
-        return (failed(d, xzerror.fault(XzBadFilterProperties(f.id),
-                                        xzerror.here(-1, -1, xzerror.XZ_LAYER_FILTER))),
-                bytes.zeros(0), false)
-    // THE LIMIT IS A POLICY AND NOTHING ABOUT THE FILE: a block asking
-    // for 4 GiB from a caller who budgeted 64 MiB is a good block
-    // meeting a good bound, which is why it is `is_limit` and not
-    // `is_corrupt`.
-    if d.dict_limit >= 0 and window > d.dict_limit
-        return (failed(d, xzerror.fault(XzLimitReached(window, d.dict_limit),
-                                        xzerror.here(-1, 0, xzerror.XZ_LAYER_BLOCK))),
-                bytes.zeros(0), false)
-    // A declared uncompressed size is the block's exact output length,
-    // so it is the whole answer and no growth is needed.  Nothing else
-    // bounds it, so the dictionary window is the start and `restart_block`
-    // is what carries on from there.
-    var want = window
-    if want < XZ_DICT_BYTES_LEAST
-        want = XZ_DICT_BYTES_LEAST
-    if xzblock.has_uncompressed_size(h)
-        want = declared_reservation(want, h.uncompressed_size, d.dict_limit)
-    if d.limit >= 0
-        want = within_output_limit(want, d.limit - d.produced)
-    match xzlzma2.decoder(bytes.zeros(want), bytes.zeros(XZ_PROBS_BYTES))
-        // cov: skip — `want` is at least one byte and the probability buffer is the format's own count
+        return Err(xzerror.fault(XzBadFilterProperties(f.id),
+                                 xzerror.here(-1, -1, xzerror.XZ_LAYER_FILTER)))
+    if xzlimits.is_over(window, dict_limit)
+        return Err(xzerror.fault(XzLimitReached(window, dict_limit),
+                                 xzerror.here(-1, at, xzerror.XZ_LAYER_BLOCK)))
+    Ok(window)
+
+// The fault for a block whose header declares more content than the
+// output limit leaves room for, or `None`.  `before` is the content
+// the decode has produced before the block.
+fn declared_over(h: XzBlockHeader, before: Int, limit: Int, at: Int) -> ?XzFault
+    if xzblock.has_uncompressed_size(h) and xzlimits.is_over(before + h.uncompressed_size, limit)
+        return Some(xzerror.fault(XzLimitReached(before + h.uncompressed_size, limit),
+                                  xzerror.here(-1, at, xzerror.XZ_LAYER_BLOCK)))
+    None
+
+// Start decoding the body of a block whose header has been read and
+// dropped.
+fn open_block(d: XzDecoder, h: XzBlockHeader, size: Int) -> (XzDecoder, Bytes, Bool) []
+    match block_window(h, d.limits.max_dict_bytes, 0)
+        Err(f) =>
+            return (failed(d, f), bytes.zeros(0), false)
+        Ok(_)  => ()
+
+    if let Some(f) = declared_over(h, d.produced, d.limits.max_output_bytes, 0)
+        return (failed(d, f), bytes.zeros(0), false)
+
+    // The probability array is the decoder's and outlives the block;
+    // the output buffer starts small and grows as the chunks ask.
+    var dd = XzDecoder { ...d }
+    var probs = dd.probs
+    if bytes.len(probs) < XZ_PROBS_BYTES
+        probs = bytes.zeros(XZ_PROBS_BYTES)
+
+    match xzlzma2.decoder(bytes.zeros(XZ_BLOCK_BYTES_START), var probs)
+        // cov: skip — both buffers are at least the sizes the decoder asks for
         Err(fault) => (failed(d, fault), bytes.zeros(0), false)
         Ok(lz)     =>
-            let next = moved_to(holding(dropped(d, 0), Some(h), Some(lz)),
+            let opened = XzDecoder { ...d, probs: probs, held: [], held_bytes: 0, body_in: 0,
+                                     header_bytes: size }
+            let next = moved_to(holding(opened, Some(h), Some(lz)),
                                 STAGE_BLOCK_BODY, xzerror.XZ_LAYER_BLOCK)
             (next, bytes.zeros(0), true)
 
+// A block's LZMA2 decoder with room for one more chunk, the content
+// set aside before a dictionary reset, and the count of those bytes.
+struct XzChunked
+    var lz: XzLzma2State
+    var held: [Bytes]
+    held_bytes: Int
+
+// Decode the LZMA2 chunk at `at` in `src`, after making room for it.
+//
+// The chunk's header names how much it produces, so the output limit
+// is checked against that number before any memory is set aside for
+// it: `before` is the content of the blocks before this one, and the
+// block's own content so far is added to it.  The buffer then grows to
+// hold the chunk, by doubling, and never past the room the limit
+// leaves.
+//
+// A DICTIONARY RESET INSIDE A BLOCK keeps what came before it: the
+// bytes are set aside in `held` and the buffer starts over, so a match
+// after the reset cannot reach them and the block's content is still
+// every byte the chunks produced.
+fn next_chunk(var c: XzChunked, src: Bytes, at: Int, before: Int,
+              limit: Int) -> Result<XzChunked, XzFault> []
+    let ch = match xzlzma2.read_chunk(src, at)
+        Err(f) =>
+            return Err(f)
+        Ok(x)  => x
+    var lz = c.lz
+    var held = c.held
+    var held_bytes = c.held_bytes
+    var base = xzlzma2.produced_of(lz)
+    if not ch.is_end and xzlzma2.resets_dictionary(ch.reset) and base > 0
+        held = list.push(held, bytes.slice(lz.dict, 0, base))
+        held_bytes = held_bytes + base
+        base = 0
+
+    let total = before + held_bytes + base + ch.uncompressed_size
+    if xzlimits.is_over(total, limit)
+        return Err(xzerror.fault(XzLimitReached(total, limit),
+                                 xzerror.here(-1, at, xzerror.XZ_LAYER_LZMA2)))
+    let room = base + ch.uncompressed_size + XZ_MATCH_ROOM
+    if room > bytes.len(lz.dict)
+        var size = bytes.len(lz.dict) * 2
+        if limit >= 0 and size > limit - before - held_bytes + XZ_MATCH_ROOM
+            size = limit - before - held_bytes + XZ_MATCH_ROOM
+        if size < room
+            size = room
+
+        var bigger = bytes.zeros(size)
+        bytes.copy_into(bigger, 0, lz.dict, 0, base)
+        lz = XzLzma2State { ...lz, dict: bigger }
+
+    match xzlzma2.decode_chunk(var lz, src, at)
+        Err(f)   => Err(f)
+        Ok(next) => Ok(XzChunked { lz: next, held: held, held_bytes: held_bytes })
+
+// The content of a block: what was set aside before a dictionary reset,
+// then the buffer's first `produced` bytes, in one new buffer.
+fn block_content(held: [Bytes], lz: XzLzma2State) -> Bytes
+    var tail = bytes.slice(lz.dict, 0, xzlzma2.produced_of(lz))
+    if list.len(held) == 0
+        return tail
+    var all = held[:]
+    list.push(all, tail)
+    joined(var all)
+
 // The next LZMA2 chunk of the block in progress, or its end marker.
+//
+// A chunk is decoded once it is all here, and its bytes are dropped
+// from the input then: the block's content is in the output buffer,
+// so nothing behind the cursor is read again.
 fn block_body_step(d: XzDecoder) -> (XzDecoder, Bytes, Bool) []
     match d.lzma2
         // cov: skip — a block body is only entered with a decoder
         None     => (failed(d, bad_parameter("xzdec: a block body with no decoder")),
                  bytes.zeros(0), false)
         Some(lz) =>
-            let at = xzlzma2.consumed_of(lz)
-            if at >= bytes.len(d.pending)
+            if left(d) < 1
                 return (d, bytes.zeros(0), false)
-            if (bytes.byte_at(d.pending, at) ?? -1) == xzlzma2.XZ_LZMA2_END
-                return close_block(d, lz, at)
-            match xzlzma2.decode_chunk(lz, d.pending, at)
-                Ok(next) =>
-                    // The output bound is checked per chunk, so a file
-                    // that declares no size cannot outrun it: waiting
-                    // for the block's end would be waiting for the
-                    // whole allocation first.
-                    let total = d.produced + xzlzma2.produced_of(next)
-                    if d.limit >= 0 and total > d.limit
-                        (failed(d, xzerror.fault(XzLimitReached(total, d.limit),
-                                                 xzerror.here(-1, at,
-                                                              xzerror.XZ_LAYER_BLOCK))),
-                         bytes.zeros(0), false)
-                    else
-                        (holding_copied(d, next), bytes.zeros(0), true)
-                Err(f)   =>
+            if ahead(d, 0) == xzlzma2.XZ_LZMA2_END
+                return close_block(d, lz)
+            var dd = XzDecoder { ...d }
+            var c = XzChunked { lz: XzLzma2State { ...lz }, held: dd.held,
+                                held_bytes: d.held_bytes }
+            match next_chunk(var c, d.pending, d.pos, d.produced, d.limits.max_output_bytes)
+                Ok(after) =>
+                    var next = XzChunked { ...after }
+                    let used = xzlzma2.consumed_of(next.lz) - d.pos
+                    let moved = XzDecoder { ...d, held: next.held, held_bytes: next.held_bytes,
+                                            body_in: d.body_in + used }
+                    (dropped(holding(moved, d.block, Some(next.lz)), used),
+                     bytes.zeros(0), true)
+                Err(f)    =>
                     // A chunk that is not all there yet is not a
                     // failure: the next `feed` brings the rest.
                     if xzerror.is_incomplete(f.kind)
                         (d, bytes.zeros(0), false)
                     else
-                        if xzerror.is_limit(f.kind)
-                            restart_block(d, lz, f)
-                        else
-                            (failed(d, f), bytes.zeros(0), false)
-
-// The same decoder carrying a different LZMA2 state.
-fn holding_copied(d: XzDecoder, lz: XzLzma2State) -> XzDecoder
-    holding(d, d.block, Some(lz))
-
-// Grow a block's dictionary and decode it again from its first chunk.
-//
-// THE DICTIONARY IS THE OUTPUT BUFFER, and a block that declares no
-// uncompressed size may produce more than its window holds.  Doubling
-// and starting the block over is exact — the input is all still there,
-// and a linear buffer holds what a circular window would — and the
-// restarts are geometric, so a block that overflows k times costs less
-// than twice one pass.  The fault is answered again, unchanged, when
-// growing cannot be what is wrong.
-fn restart_block(d: XzDecoder, lz: XzLzma2State, f: XzFault) -> (XzDecoder, Bytes, Bool) []
-    let had = bytes.len(lz.dict)
-    // A dictionary of one byte cannot be doubled usefully and the
-    // 4 GiB the format's largest window can ask for is the ceiling, so
-    // a fault above it is about something other than the dictionary.
-    if had >= 2147483648
-        // cov: skip — a dictionary of 2 GiB is never allocated by this package
-        return (failed(d, f), bytes.zeros(0), false)
-    var want = had * 2
-    if d.limit >= 0 and want > d.limit
-        want = d.limit
-    if want <= had
-        return (failed(d, f), bytes.zeros(0), false)
-    match xzlzma2.decoder(bytes.zeros(want), bytes.zeros(XZ_PROBS_BYTES))
-        // cov: skip — `want` was doubled above the current dictionary, so the decoder cannot refuse it
-        Err(fault) => (failed(d, fault), bytes.zeros(0), false)
-        Ok(fresh)  => (moved_to(holding(d, d.block, Some(fresh)),
-                                STAGE_BLOCK_BODY, xzerror.XZ_LAYER_BLOCK),
-                       bytes.zeros(0), true)
+                        (failed(d, f), bytes.zeros(0), false)
 
 // The end marker of the block's last chunk: everything after it, which
 // is the padding and the check, and then the block's own accounting.
-fn close_block(d: XzDecoder, lz: XzLzma2State, at: Int) -> (XzDecoder, Bytes, Bool) []
+fn close_block(d: XzDecoder, lz: XzLzma2State) -> (XzDecoder, Bytes, Bool) []
     let Some(h) = d.block else
         // cov: skip — a body is only left with its own header in hand
         return (failed(d, bad_parameter("xzdec: a block body with no header")),
@@ -499,46 +470,44 @@ fn close_block(d: XzDecoder, lz: XzLzma2State, at: Int) -> (XzDecoder, Bytes, Bo
         Ok(n)  => n
         // cov: skip — `check_of` names a check the stream header already accepted
         Err(_) => 0
-    let hsize = match xzblock.header_bytes(h)
-        Ok(b)  => bytes.len(b)
-        // cov: skip — `read_header` refuses a zero size and applies the same chain check
-        Err(f) => 0
-    let data_bytes = at + 1
+    let hsize = d.header_bytes
+    let data_bytes = d.body_in + 1
     let pad = block_padding(hsize, data_bytes, check_bytes)
-    let need = data_bytes + pad + check_bytes
-    if bytes.len(d.pending) < need
+    let need = 1 + pad + check_bytes
+    if left(d) < need
         return (d, bytes.zeros(0), false)
-    if not xzvli.padding_is_clean(d.pending, data_bytes, pad)
+    if not xzvli.padding_is_clean(d.pending, d.pos + 1, pad)
         return (failed(d, xzerror.fault(XzBadBlockHeader(data_bytes),
                                         xzerror.here(-1, data_bytes,
                                                      xzerror.XZ_LAYER_BLOCK))),
                 bytes.zeros(0), false)
-    let produced = xzlzma2.produced_of(lz)
     // THE CHAIN RUNS BACKWARDS ON THE WAY IN: the block's content is
     // what comes out of the LAST filter and then through each of the
     // others in reverse, which is why the converters are undone here
     // and not chunk by chunk.
-    var content = bytes.clone(lz.dict)
+    var content = block_content(d.held, lz)
+    let produced = bytes.len(content)
     var i = list.len(h.filters) - 2
     while i >= 0
         match xzfilter.decode_in_place(list.get(h.filters, i), var content, 0, produced)
             Err(f) =>
                 // cov: skip — a converter chain `read_header` accepted cannot fail to apply
                 return (failed(d, f), bytes.zeros(0), false)
-            Ok(b)  =>
-                content = bytes.clone(b)
+            Ok(_)  => ()
         i = i - 1
+
     match xzblock.check_sizes(h, data_bytes, produced)
         Err(f) =>
             return (failed(d, f), bytes.zeros(0), false)
         Ok(_)  => ()
+
     // An unsupported check has a size the format fixes, so the bytes
     // are stepped over whether or not anything verified them; only
     // `with_strict_check` makes that a refusal, and it did so when the
     // stream header was read.
     var good = check == xzcheck.XZ_CHECK_NONE
     if check != xzcheck.XZ_CHECK_NONE and xzcheck.is_supported(check)
-        let stated = bytes.slice(d.pending, data_bytes + pad, need)
+        let stated = bytes.slice(d.pending, d.pos + 1 + pad, d.pos + need)
         match xzcheck.start(check)
             Err(f) =>
                 // cov: skip — the check came from a stream header that already accepted it
@@ -555,6 +524,7 @@ fn close_block(d: XzDecoder, lz: XzLzma2State, at: Int) -> (XzDecoder, Bytes, Bo
                                                                  xzerror.XZ_LAYER_CHECK))),
                             bytes.zeros(0), false)
                 good = true
+
     let record = xzindex.record(hsize + data_bytes + check_bytes, produced)
     // A `none` check verified nothing, so a stream that declares one
     // leaves `verified_out` at zero however much it produced — which is
@@ -562,45 +532,33 @@ fn close_block(d: XzDecoder, lz: XzLzma2State, at: Int) -> (XzDecoder, Bytes, Bo
     var verified = 0
     if good and check != xzcheck.XZ_CHECK_NONE
         verified = produced
-    let settled = advanced(moved_to(holding(dropped(d, need), None, None),
-                                    STAGE_BLOCK, xzerror.XZ_LAYER_BLOCK),
-                           produced, verified, 1, Some(record))
-    (settled, bytes.slice(content, 0, produced), true)
+
+    let emptied = XzDecoder { ...d, held: [], held_bytes: 0, body_in: 0 }
+    var closed = moved_to(holding(dropped(emptied, need), None, None),
+                          STAGE_BLOCK, xzerror.XZ_LAYER_BLOCK)
+    let settled = advanced(var closed, produced, verified, record)
+    (settled, content, true)
 
 // The index that follows a stream's last block.
 fn index_step(d: XzDecoder) -> (XzDecoder, Bytes, Bool) []
-    let want = index_bytes_for(d.read_records)
-    if bytes.len(d.pending) < want
+    let want = index_bytes_for(d)
+    if left(d) < want
         return (d, bytes.zeros(0), false)
-    match xzindex.read(d.pending, 0)
+    match xzindex.read(d.pending, d.pos)
         Err(f) => (failed(d, f), bytes.zeros(0), false)
         Ok(i)  =>
             match xzindex.agrees_with(i, d.read_records)
                 Err(f) => (failed(d, f), bytes.zeros(0), false)
                 Ok(_)  =>
-                    let next = XzDecoder { layer: d.layer, stage: STAGE_FOOTER,
-                                           stream: d.stream,
-                                           streams: d.streams,
-                                           blocks: d.blocks,
-                                           read_records: d.read_records,
-                                           consumed: d.consumed,
-                                           produced: d.produced,
-                                           verified: d.verified,
-                                           dict_limit: d.dict_limit,
-                                           limit: d.limit,
-                                           strict_check: d.strict_check,
-                                           strict_tail: d.strict_tail,
-                                           failure: d.failure,
-                                           pending: d.pending, block: None,
-                                           lzma2: None,
+                    let next = XzDecoder { ...d, stage: STAGE_FOOTER, block: None, lzma2: None,
                                            index_started: true }
                     (dropped(next, want), bytes.zeros(0), true)
 
 // The twelve bytes a stream ends with.
 fn footer_step(d: XzDecoder) -> (XzDecoder, Bytes, Bool) []
-    if bytes.len(d.pending) < xzstream.XZ_FOOTER_BYTES
+    if left(d) < xzstream.XZ_FOOTER_BYTES
         return (d, bytes.zeros(0), false)
-    let tail = bytes.slice(d.pending, 0, xzstream.XZ_FOOTER_BYTES)
+    let tail = bytes.slice(d.pending, d.pos, d.pos + xzstream.XZ_FOOTER_BYTES)
     match xzstream.read_footer(tail)
         Err(f) => (failed(d, f), bytes.zeros(0), false)
         Ok(f)  =>
@@ -614,41 +572,43 @@ fn footer_step(d: XzDecoder) -> (XzDecoder, Bytes, Bool) []
                         return (failed(d, xzerror.fault(XzFlagsMismatch,
                                                         at_stream(10))),
                                 bytes.zeros(0), false)
+
                     // The footer's backward size must name the index
                     // that was just read, which is the one field that
                     // makes seeking into a stream possible.
-                    let here = index_bytes_for(d.read_records)
+                    let here = index_bytes_for(d)
                     if f.index_bytes != here
                         return (failed(d, xzerror.fault(XzBadBackwardSize(f.index_bytes),
                                                         at_stream(4))),
                                 bytes.zeros(0), false)
-                    let done = stream_done(moved_to(dropped(d, xzstream.XZ_FOOTER_BYTES),
-                                                    STAGE_BETWEEN,
-                                                    xzerror.XZ_LAYER_STREAM))
-                    (done, bytes.zeros(0), true)
+                    let done = moved_to(dropped(d, xzstream.XZ_FOOTER_BYTES),
+                                        STAGE_BETWEEN, xzerror.XZ_LAYER_STREAM)
+                    (XzDecoder { ...done, streams: done.streams + 1 }, bytes.zeros(0), true)
 
 // Past a footer: stream padding in four-byte groups, another stream, or
 // the end of the input.
 fn between_step(d: XzDecoder) -> (XzDecoder, Bytes, Bool) []
-    if bytes.len(d.pending) == 0
+    if left(d) == 0
         return (d, bytes.zeros(0), false)
-    let first = bytes.byte_at(d.pending, 0) ?? -1
+    let first = ahead(d, 0)
     if first == 0
         // Stream padding is whole four-byte groups of zeroes, so fewer
         // than four left is either the end of the input or bytes that
         // are not padding — and only a whole group may be stepped
         // over, or a file cut mid-group would look like one that was
         // padded correctly.
-        if bytes.len(d.pending) < 4
+        if left(d) < 4
             return (d, bytes.zeros(0), false)
         var i = 0
         while i < 4
-            if (bytes.byte_at(d.pending, i) ?? -1) != 0
+            if ahead(d, i) != 0
                 return (trailing_bytes(d, 0), bytes.zeros(0), false)
             i = i + 1
+
         return (dropped(d, 4), bytes.zeros(0), true)
     if d.strict_tail and first != 0xFD
         return (trailing_bytes(d, 0), bytes.zeros(0), false)
+
     // Another stream, or bytes that are not one — and the stream
     // header's own magic check is what says which.  The transition
     // costs no bytes, so `feed`'s loop moves on to the header itself.
@@ -699,18 +659,16 @@ pub struct XzDecoder
     blocks: Int
     // The index records the decoder has built from the blocks it read,
     // which the stream's own index is checked against.
-    read_records: [XzIndexRecord]
+    var read_records: [XzIndexRecord]
     // Compressed bytes consumed so far, across every `feed`.
     consumed: Int
     // Content bytes produced so far.
     produced: Int
     // Content bytes whose block check has been verified.
     verified: Int
-    // The largest dictionary this decoder will accept a block asking
-    // for, in bytes.
-    dict_limit: Int
-    // The output bound from `with_limit`, or `-1` for unbounded.
-    limit: Int
+    // What the decoder accepts from the file: the content, the
+    // dictionary a block asks for, and the number of streams.
+    limits: XzLimits
     // Whether an unsupported check type is a refusal rather than a
     // skip.
     strict_check: Bool
@@ -718,18 +676,33 @@ pub struct XzDecoder
     strict_tail: Bool
     // The sticky failure, or absent.
     failure: ?XzFault
-    // Compressed bytes that have been fed and not consumed yet.  Byte
-    // zero of this is the next byte the machine will look at, so a
+    // Compressed bytes that have been fed, from the first one not yet
+    // dropped.  `pos` is the next byte the machine will look at, so a
     // chunk boundary anywhere — inside a header, a size field or a
-    // block's last chunk — is carried rather than discarded.
+    // chunk — is carried rather than discarded.  `feed` drops the bytes
+    // before `pos` when it adds the next chunk.
     pending: Bytes
+    // Where in `pending` the unused input starts.
+    pos: Int
     // The header of the block being decoded, or absent between blocks.
     block: ?XzBlockHeader
     // The LZMA2 chunk decoder of the block in progress, or absent
-    // between blocks.  Its dictionary is also the block's output, and
-    // `consumed_of` on it is how far into the block's body the
-    // machine has read.
+    // between blocks.  Its dictionary is also the block's output.
     lzma2: ?XzLzma2State
+    // The probability array the blocks share, empty until the first
+    // block opens.
+    var probs: Bytes
+    // The content of the block in progress from before its last
+    // dictionary reset, and how many bytes that is.
+    var held: [Bytes]
+    held_bytes: Int
+    // How many bytes of the block in progress's body have been read.
+    body_in: Int
+    // How many bytes the block in progress's header occupied.
+    header_bytes: Int
+    // The bytes the records of the stream in progress take in its
+    // index, without the indicator, the count, the padding and the CRC.
+    index_body: Int
     // Whether the index indicator has been passed.  Kept only so that
     // `finish` can tell a file that stopped between blocks from one
     // that stopped in the middle of its table of contents, which are
@@ -739,11 +712,15 @@ pub struct XzDecoder
 // The dictionary limit a fresh decoder starts with: 67,108,864 bytes.
 //
 // 64 MiB, which is what `xz -9` asks for — so the ordinary file
-// decodes without ceremony and a file asking for 4 GiB does not.
+// decodes without ceremony and a file asking for 4 GiB does not.  The
+// same number as `xzlimits.XZ_DICT_LIMIT_DEFAULT`.
 pub const XZ_DICT_LIMIT_DEFAULT = 67108864
 
-// A decoder with nothing fed to it, a 64 MiB dictionary limit,
-// unbounded output, and neither strictness.
+// A decoder with nothing fed to it, the default limits and neither
+// strictness.
+//
+// The limits are `xzlimits.default_limits()`: 1 GiB of content, a
+// 64 MiB dictionary, and any number of streams.
 //
 // ```novo
 // use xzdec
@@ -752,16 +729,44 @@ pub const XZ_DICT_LIMIT_DEFAULT = 67108864
 //     println("${xzdec.blocks_done(xzdec.decoder())}")
 // ```
 pub fn decoder() -> XzDecoder []
+    decoder_with(xzlimits.default_limits())
+
+// A decoder that holds a file to the limits a caller names.
+//
+// A file that goes past one fails the decoder with an error value:
+// `XzLimitReached` for the content and the dictionary, `XzTooLarge`
+// naming the limit for the others.
+//
+// ```novo
+// use xzdec
+// use xzlimits
+//
+// fn main() [io]
+//     let l = xzlimits.with_output_limit(xzlimits.default_limits(), 1048576)
+//     println("${xzdec.limit_of(xzdec.decoder_with(l))}")          // 1048576
+// ```
+pub fn decoder_with(l: XzLimits) -> XzDecoder []
     XzDecoder { layer: xzerror.XZ_LAYER_STREAM, stage: STAGE_STREAM_HEADER,
                 stream: None, streams: 0, blocks: 0, read_records: [],
-                consumed: 0, produced: 0, verified: 0,
-                dict_limit: XZ_DICT_LIMIT_DEFAULT, limit: -1,
+                consumed: 0, produced: 0, verified: 0, limits: l,
                 strict_check: false, strict_tail: false, failure: None,
-                pending: bytes.zeros(0), block: None, lzma2: None,
-                index_started: false }
+                pending: bytes.zeros(0), pos: 0, block: None, lzma2: None,
+                probs: bytes.zeros(0), held: [], held_bytes: 0, body_in: 0,
+                header_bytes: 0, index_body: 0, index_started: false }
+
+// The limits a decoder holds a file to.
+//
+// ```novo
+// use xzdec
+//
+// fn main() [io]
+//     println("${xzdec.limits_of(xzdec.decoder()).max_streams}")     // -1
+// ```
+pub fn limits_of(d: XzDecoder) -> XzLimits []
+    d.limits
 
 // A decoder that refuses a block asking for a dictionary larger than
-// `cap` bytes.
+// `cap` bytes.  `-1` turns the limit off.
 //
 // `XzLimitReached` carrying both numbers, which `xzerror.is_limit`
 // separates from damage: a block that wants 64 MiB from a caller who
@@ -775,14 +780,7 @@ pub fn decoder() -> XzDecoder []
 //     println("${xzdec.dict_limit_of(xzdec.with_dict_limit(xzdec.decoder(), 8388608))}")
 // ```
 pub fn with_dict_limit(d: XzDecoder, cap: Int) -> XzDecoder []
-    XzDecoder { layer: d.layer, stage: d.stage, stream: d.stream,
-                streams: d.streams, blocks: d.blocks,
-                read_records: d.read_records, consumed: d.consumed,
-                produced: d.produced, verified: d.verified,
-                dict_limit: cap, limit: d.limit,
-                strict_check: d.strict_check, strict_tail: d.strict_tail,
-                failure: d.failure, pending: d.pending, block: d.block,
-                lzma2: d.lzma2, index_started: d.index_started }
+    XzDecoder { ...d, limits: xzlimits.with_dict_limit(d.limits, cap) }
 
 // The dictionary limit in force, in bytes.
 //
@@ -793,13 +791,15 @@ pub fn with_dict_limit(d: XzDecoder, cap: Int) -> XzDecoder []
 //     println("${xzdec.dict_limit_of(xzdec.decoder())}")
 // ```
 pub fn dict_limit_of(d: XzDecoder) -> Int []
-    d.dict_limit
+    d.limits.max_dict_bytes
 
 // A decoder that refuses to produce more than `cap` bytes of content.
 //
-// `-1` is unbounded, which is the default — an `.xz` usually declares
-// its uncompressed size, so a caller who wants to know asks
-// `index_of` rather than guarding against a surprise.
+// The default is 1 GiB.  `-1` turns the limit off, for a caller that
+// trusts the file or bounds it some other way.  A block header that
+// declares more than the limit leaves is refused before the block is
+// read; a block that declares nothing is refused at the first chunk
+// that would pass it.  Either is `XzLimitReached`.
 //
 // ```novo
 // use xzdec
@@ -808,25 +808,18 @@ pub fn dict_limit_of(d: XzDecoder) -> Int []
 //     println("${xzdec.limit_of(xzdec.with_limit(xzdec.decoder(), 1048576))}")
 // ```
 pub fn with_limit(d: XzDecoder, cap: Int) -> XzDecoder []
-    XzDecoder { layer: d.layer, stage: d.stage, stream: d.stream,
-                streams: d.streams, blocks: d.blocks,
-                read_records: d.read_records, consumed: d.consumed,
-                produced: d.produced, verified: d.verified,
-                dict_limit: d.dict_limit, limit: cap,
-                strict_check: d.strict_check, strict_tail: d.strict_tail,
-                failure: d.failure, pending: d.pending, block: d.block,
-                lzma2: d.lzma2, index_started: d.index_started }
+    XzDecoder { ...d, limits: xzlimits.with_output_limit(d.limits, cap) }
 
-// The output bound in force, or `-1`.
+// The output limit in force, or `-1`.
 //
 // ```novo
 // use xzdec
 //
 // fn main() [io]
-//     println("${xzdec.limit_of(xzdec.decoder())}")
+//     println("${xzdec.limit_of(xzdec.decoder())}")                 // 1073741824
 // ```
 pub fn limit_of(d: XzDecoder) -> Int []
-    d.limit
+    d.limits.max_output_bytes
 
 // A decoder that refuses a stream whose check type it cannot verify.
 //
@@ -843,14 +836,7 @@ pub fn limit_of(d: XzDecoder) -> Int []
 //     println("${xzdec.is_strict_check(xzdec.with_strict_check(xzdec.decoder()))}")
 // ```
 pub fn with_strict_check(d: XzDecoder) -> XzDecoder []
-    XzDecoder { layer: d.layer, stage: d.stage, stream: d.stream,
-                streams: d.streams, blocks: d.blocks,
-                read_records: d.read_records, consumed: d.consumed,
-                produced: d.produced, verified: d.verified,
-                dict_limit: d.dict_limit, limit: d.limit,
-                strict_check: true, strict_tail: d.strict_tail,
-                failure: d.failure, pending: d.pending, block: d.block,
-                lzma2: d.lzma2, index_started: d.index_started }
+    XzDecoder { ...d, strict_check: true }
 
 // Whether `with_strict_check` was asked for.
 //
@@ -877,14 +863,7 @@ pub fn is_strict_check(d: XzDecoder) -> Bool []
 //     println("${xzdec.is_strict_tail(xzdec.with_strict_tail(xzdec.decoder()))}")
 // ```
 pub fn with_strict_tail(d: XzDecoder) -> XzDecoder []
-    XzDecoder { layer: d.layer, stage: d.stage, stream: d.stream,
-                streams: d.streams, blocks: d.blocks,
-                read_records: d.read_records, consumed: d.consumed,
-                produced: d.produced, verified: d.verified,
-                dict_limit: d.dict_limit, limit: d.limit,
-                strict_check: d.strict_check, strict_tail: true,
-                failure: d.failure, pending: d.pending, block: d.block,
-                lzma2: d.lzma2, index_started: d.index_started }
+    XzDecoder { ...d, strict_tail: true }
 
 // Whether `with_strict_tail` was asked for.
 //
@@ -919,24 +898,20 @@ pub fn feed(d: XzDecoder, chunk: Bytes) -> (XzDecoder, Bytes) []
     // how much the caller has handed over, and a caller watching it
     // while a decode fails must not see the number stop.
     if let Some(_) = d.failure
-        return (took_in(d, bytes.len(chunk)), bytes.zeros(0))
-    let stacked = XzDecoder { layer: d.layer, stage: d.stage,
-                              stream: d.stream, streams: d.streams,
-                              blocks: d.blocks, read_records: d.read_records,
-                              consumed: d.consumed, produced: d.produced,
-                              verified: d.verified, dict_limit: d.dict_limit,
-                              limit: d.limit, strict_check: d.strict_check,
-                              strict_tail: d.strict_tail, failure: d.failure,
-                              pending: d.pending + chunk, block: d.block,
-                              lzma2: d.lzma2,
-                              index_started: d.index_started }
+        return (XzDecoder { ...d, consumed: d.consumed + bytes.len(chunk) }, bytes.zeros(0))
+
+    // The bytes already used are dropped here, so the copy is of the
+    // unused input and the new chunk.  The unused input is at most one
+    // LZMA2 chunk, one block header or one index.
+    let rest = bytes.slice(d.pending, d.pos, bytes.len(d.pending))
+    let stacked = XzDecoder { ...d, pending: rest + chunk, pos: 0 }
     // THE COUNT IS OF BYTES HANDED OVER, NOT BYTES LOOKED AT YET.  A
     // chunk of six that completed a twelve-byte header half of which
     // was fed earlier has all six of itself in `total_in`, however much
     // of the header the machine went on to read — which is what makes
     // the counter comparable with the file's own size at any instant
     // rather than only between chunk boundaries.
-    drain(took_in(stacked, bytes.len(chunk)))
+    drain(XzDecoder { ...stacked, consumed: d.consumed + bytes.len(chunk) })
 
 // End of stream: the last content, or the reason there is none.
 //
@@ -965,33 +940,29 @@ pub fn finish(d: XzDecoder) -> Result<Bytes, XzFault> []
                 // fewer than four zeroes — a stream-padding group that
                 // was cut — and only `with_strict_tail` makes that an
                 // error rather than the end of the file.
-                if next.strict_tail and left_over(next) > 0
+                if next.strict_tail and left(next) > 0
                     return Err(xzerror.fault(XzTrailingBytes(next.produced + 1),
-                                             at_stream(bytes.len(next.pending) - 1)))
+                                             at_stream(left(next) - 1)))
                 Ok(out)
             else
                 if next.index_started
                     Err(xzerror.fault(
                         XzIndexMismatch("the stream ended inside its index"),
-                        xzerror.here(-1, bytes.len(next.pending),
+                        xzerror.here(-1, left(next),
                                      xzerror.XZ_LAYER_INDEX)))
                 else
                     Err(xzerror.fault(XzTruncated(wanted_more(next)),
-                                      xzerror.here(-1, bytes.len(next.pending),
+                                      xzerror.here(-1, left(next),
                                                    next.layer)))
-
-// How many bytes of the input the decoder has not looked at.
-fn left_over(d: XzDecoder) -> Int
-    bytes.len(d.pending)
 
 // How many more bytes the machine needs before it can take a step.
 fn wanted_more(d: XzDecoder) -> Int
     if d.stage == STAGE_STREAM_HEADER
         // The twelve the header needs, less what has arrived.
-        return 12 - bytes.len(d.pending)
+        return 12 - left(d)
     if d.stage == STAGE_FOOTER
         // cov: skip — the one transition into STAGE_FOOTER sets index_started, so `finish` answers the index fault first
-        return 12 - bytes.len(d.pending)
+        return 12 - left(d)
     if d.stage == STAGE_BLOCK_BODY
         // A block body is a sequence of chunks, so the next byte is
         // the whole of what is missing — or the end marker is already
@@ -1128,15 +1099,35 @@ pub fn stream_header(d: XzDecoder) -> ?XzStreamHeader []
 //         Err(e) => println(e.message())
 // ```
 pub fn decompress(data: Bytes) -> Result<Bytes, XzFault> []
-    let (d, out) = feed(decoder(), data)
+    decompress_with(data, xzlimits.default_limits())
+
+// Decompress a whole `.xz` held in memory, under the limits a caller
+// names.
+//
+// ```novo
+// use std.bytes
+// use xzdec
+// use xzlimits
+//
+// fn main() [io]
+//     let l = xzlimits.with_output_limit(xzlimits.default_limits(), 4294967296)
+//     match xzdec.decompress_with(bytes.zeros(12), l)
+//         Ok(b)  => println("${bytes.len(b)} byte(s)")
+//         Err(e) => println(e.message())
+// ```
+pub fn decompress_with(data: Bytes, l: XzLimits) -> Result<Bytes, XzFault> []
+    var (d, out) = feed(decoder_with(l), data)
     match finish(d)
         Err(f)   => Err(f)
-        Ok(tail) => Ok(out + tail)
+        Ok(tail) =>
+            var parts = [out]
+            list.push(parts, bytes.clone(tail))
+            Ok(joined(var parts))
 
 // Decompress a whole `.xz`, with both bounds.
 //
-// `decompress` with the dictionary limit and the output limit a caller
-// handling an untrusted file wants.  `-1` for either is unbounded.
+// `decompress_with` with the dictionary limit and the output limit
+// replaced in the default limits.  `-1` for either turns it off.
 //
 // ```novo
 // use std.bytes
@@ -1148,11 +1139,10 @@ pub fn decompress(data: Bytes) -> Result<Bytes, XzFault> []
 //         Err(e) => println(e.message())
 // ```
 pub fn decompress_bounded(data: Bytes, dict_limit: Int, limit: Int) -> Result<Bytes, XzFault> []
-    let b = with_limit(with_dict_limit(decoder(), dict_limit), limit)
-    let (d, out) = feed(b, data)
-    match finish(d)
-        Err(f)   => Err(f)
-        Ok(tail) => Ok(out + tail)
+    let l = xzlimits.with_output_limit(xzlimits.with_dict_limit(xzlimits.default_limits(),
+                                                                dict_limit),
+                                                                limit)
+    decompress_with(data, l)
 
 // The stream header a `.xz` starts with, without decoding anything.
 //
@@ -1223,6 +1213,9 @@ pub fn index_of(data: Bytes) -> Result<XzIndex, XzFault> []
 //
 // `XzBadBlockHeader` when the offset does not land on a block header.
 //
+// `decompress_block_with` with the dictionary limit replaced in the
+// default limits, so the block's content is held to 1 GiB.
+//
 // ```novo
 // use std.bytes
 // use xzdec
@@ -1233,6 +1226,26 @@ pub fn index_of(data: Bytes) -> Result<XzIndex, XzFault> []
 //         Err(e) => println(e.message())
 // ```
 pub fn decompress_block(data: Bytes, at: Int, dict_limit: Int) -> Result<Bytes, XzFault> []
+    decompress_block_with(data, at, xzlimits.with_dict_limit(xzlimits.default_limits(), dict_limit))
+
+// Decompress one block of an `.xz` under the limits a caller names.
+//
+// The block's content is held to `max_output_bytes` and its dictionary
+// to `max_dict_bytes`; a header that declares more content than the
+// limit is refused before a byte of the body is read.
+//
+// ```novo
+// use std.bytes
+// use xzdec
+// use xzlimits
+//
+// fn main() [io]
+//     let l = xzlimits.with_output_limit(xzlimits.default_limits(), 65536)
+//     match xzdec.decompress_block_with(bytes.zeros(64), 12, l)
+//         Ok(b)  => println("${bytes.len(b)} byte(s)")
+//         Err(e) => println(e.message())
+// ```
+pub fn decompress_block_with(data: Bytes, at: Int, l: XzLimits) -> Result<Bytes, XzFault> []
     if at < 0 or at >= bytes.len(data)
         return Err(xzerror.fault(XzBadBlockHeader(at),
                                  xzerror.here(-1, at, xzerror.XZ_LAYER_BLOCK)))
@@ -1245,89 +1258,43 @@ pub fn decompress_block(data: Bytes, at: Int, dict_limit: Int) -> Result<Bytes, 
             // the block's own context.  A block decoded this way is
             // trusted only as far as its own check, which is exactly
             // what the format promises and why `pixz` can work at all.
-            let size = match xzblock.header_bytes(h)
-                Ok(b)  => bytes.len(b)
-                Err(f) =>
-                    // cov: skip — the block header was read from this same buffer, so it is all there
-                    return Err(f)
-            let start = at + size
-            if start > bytes.len(data)
-                // cov: skip — the header was read out of this same buffer, so it is all there
-                return Err(xzerror.fault(XzTruncated(start - bytes.len(data)),
-                                         xzerror.here(-1, at, xzerror.XZ_LAYER_BLOCK)))
-            decode_one_block(data, start, h, dict_limit)
+            let size = xzblock.header_size_from(bytes.byte_at(data, at) ?? 0)
+            decode_one_block(data, at + size, h, l)
 
 // Decode one block whose header has already been read and whose body
 // starts at `start`.
 fn decode_one_block(data: Bytes, start: Int, h: XzBlockHeader,
-                    dict_limit: Int) -> Result<Bytes, XzFault> []
-    let f = compression_filter(h)
-    let byte = bytes.byte_at(f.props, 0) ?? -1
-    let window = match xzfilter.lzma2_dictionary_bytes(byte)
-        Ok(n)  => n
-        // cov: skip — the chain check refused a bad properties byte before this reads it
-        Err(_) => 0
-    if window <= 0
-        // cov: skip — the chain check refused a bad properties byte before this reads it
-        return Err(xzerror.fault(XzBadFilterProperties(f.id),
-                                 xzerror.here(-1, -1, xzerror.XZ_LAYER_FILTER)))
-    if dict_limit >= 0 and window > dict_limit
-        return Err(xzerror.fault(XzLimitReached(window, dict_limit),
-                                 xzerror.here(-1, start, xzerror.XZ_LAYER_BLOCK)))
-    var want = window
-    if want < XZ_DICT_BYTES_LEAST
-        want = XZ_DICT_BYTES_LEAST
-    if xzblock.has_uncompressed_size(h)
-        let floor = want
-        want = declared_reservation(floor, h.uncompressed_size, dict_limit)
-        // The whole input is in hand here, so a declared size is also
-        // held to what the bytes behind it can expand to.
-        let expansion = (bytes.len(data) - start + 1) * XZ_EXPANSION_MAX
-        if want > expansion
-            want = math.max(floor, expansion)
-    var size = want
-    loop
-        let lz = match xzlzma2.decoder(bytes.zeros(size), bytes.zeros(XZ_PROBS_BYTES))
-            Err(fault) =>
-                // cov: skip — the size starts at the 64 KiB floor and the probability buffer is the format's own count
-                return Err(fault)
-            Ok(l)      => l
-        let attempt = walk_chunks(lz, data, start)
-        match attempt
-            Err(fault)                  =>
-                // The dictionary is the output buffer, so a block that
-                // declares no size and outgrows its window is answered
-                // by doubling rather than by an allocation the caller
-                // did not ask for.
-                if xzerror.is_limit(fault.kind) and size < 2147483648
-                    size = size * 2
-                else
-                    return Err(fault)
-            Ok((lz2, produced, end_at)) =>
-                return finish_one_block(data, h, lz2, produced, end_at, start)
-    Err(xzerror.fault(XzTruncated(-1), xzerror.here(-1, start, xzerror.XZ_LAYER_BLOCK)))
+                    l: XzLimits) -> Result<Bytes, XzFault> []
+    match block_window(h, l.max_dict_bytes, start)
+        Err(f) =>
+            return Err(f)
+        Ok(_)  => ()
 
-// Decode a block's chunks from `at` until its end marker.
-//
-// Answers the decoder, how much content there is, and where the end
-// marker was found.
-fn walk_chunks(lz: XzLzma2State, data: Bytes,
-               at: Int) -> Result<(XzLzma2State, Int, Int), XzFault> []
-    var cur = lz
-    var pos = at
+    if let Some(f) = declared_over(h, 0, l.max_output_bytes, start)
+        return Err(f)
+    let first = match xzlzma2.decoder(bytes.zeros(XZ_BLOCK_BYTES_START),
+                                      bytes.zeros(XZ_PROBS_BYTES))
+        Err(fault) =>
+            // cov: skip — both buffers are at least the sizes the decoder asks for
+            return Err(fault)
+        Ok(lz)     => lz
+    var c = XzChunked { lz: first, held: [], held_bytes: 0 }
+    var pos = start
     loop
         if pos >= bytes.len(data)
             return Err(xzerror.fault(XzTruncated(1),
                                      xzerror.here(-1, pos, xzerror.XZ_LAYER_LZMA2)))
         if (bytes.byte_at(data, pos) ?? -1) == xzlzma2.XZ_LZMA2_END
-            return Ok((cur, xzlzma2.produced_of(cur), pos))
-        match xzlzma2.decode_chunk(var cur, data, pos)
+            break
+        match next_chunk(var c, data, pos, 0, l.max_output_bytes)
             Err(f)   =>
                 return Err(f)
             Ok(next) =>
-                cur = next
-                pos = xzlzma2.consumed_of(cur)
-    Err(xzerror.fault(XzTruncated(-1), xzerror.here(-1, at, xzerror.XZ_LAYER_LZMA2)))
+                c = next
+                pos = xzlzma2.consumed_of(c.lz)
+
+    var content = block_content(c.held, c.lz)
+    finish_one_block(h, var content, pos - start + 1)
 
 // The tail of a block whose chunks have all been decoded: its filters
 // run backwards on the way in, and its two declared sizes.
@@ -1338,24 +1305,24 @@ fn walk_chunks(lz: XzLzma2State, data: Bytes,
 // of what random access costs, and it is why the format wants a
 // whole-file reader to verify the stream's checks and this call to be
 // used for the blocks in between.
-fn finish_one_block(data: Bytes, h: XzBlockHeader, lz: XzLzma2State, produced: Int, at: Int,
-                    start: Int) -> Result<Bytes, XzFault> []
-    let data_bytes = at - start + 1
-    var content = bytes.clone(lz.dict)
+fn finish_one_block(h: XzBlockHeader, var content: Bytes,
+                    data_bytes: Int) -> Result<Bytes, XzFault> []
+    let produced = bytes.len(content)
     var i = list.len(h.filters) - 2
     while i >= 0
         match xzfilter.decode_in_place(list.get(h.filters, i), var content, 0, produced)
             Err(f) =>
                 // cov: skip — a converter chain `read_header` accepted cannot fail to apply
                 return Err(f)
-            Ok(b)  =>
-                content = bytes.clone(b)
+            Ok(_)  => ()
         i = i - 1
+
     match xzblock.check_sizes(h, data_bytes, produced)
         Err(f) =>
             return Err(f)
         Ok(_)  => ()
-    Ok(bytes.slice(content, 0, produced))
+
+    Ok(content)
 
 // Decompress everything a stream yields.
 //
@@ -1365,7 +1332,8 @@ fn finish_one_block(data: Bytes, h: XzBlockHeader, lz: XzLzma2State, produced: I
 // `S` supplies" — the call site substitutes it, a `File` charges its
 // caller `[io]`, an in-memory buffer charges nothing, and this package
 // remains `core` because it has not named an effect of its own
-// (SPEC § 5.6).
+// (SPEC § 5.6).  The default limits apply; `read_all_with` takes
+// others.
 //
 // ```novo
 // use std.bytes
@@ -1386,10 +1354,35 @@ fn finish_one_block(data: Bytes, h: XzBlockHeader, lz: XzLzma2State, produced: I
 //         Err(e) => println(e.message())
 // ```
 pub fn read_all<S: Read[e]>(src: S) -> Result<Bytes, XzFault> [e]
+    read_all_with(src, xzlimits.default_limits())
+
+// `read_all` under the limits a caller names.
+//
+// ```novo
+// use std.bytes
+// use xzdec
+// use xzerror
+// use xzlimits
+//
+// fn read_xz(path: Str) -> Result<Bytes, XzFault> [io, fs]
+//     let l = xzlimits.with_output_limit(xzlimits.default_limits(), 16777216)
+//     match File.open_read(path)
+//         None    => Err(xzerror.fault(XzSourceFailed,
+//                                      xzerror.here(-1, -1, 0)))
+//         Some(f) =>
+//             let h: File = f
+//             xzdec.read_all_with(h, l)
+//
+// fn main() [io, fs]
+//     match read_xz("data.xz")
+//         Ok(b)  => println("${bytes.len(b)} byte(s)")
+//         Err(e) => println(e.message())
+// ```
+pub fn read_all_with<S: Read[e]>(src: S, l: XzLimits) -> Result<Bytes, XzFault> [e]
     // The pump is written once and the effect is the source's: this
     // function calls `read` and nothing else, so it charges exactly
     // what the impl behind `S` charges and not one effect more.
-    var d = decoder()
+    var d = decoder_with(l)
     var parts: [Bytes] = []
     loop
         match src.read(65536)
@@ -1400,12 +1393,13 @@ pub fn read_all<S: Read[e]>(src: S) -> Result<Bytes, XzFault> [e]
             Ok(chunk) =>
                 if bytes.len(chunk) == 0
                     break
-                let (next, out) = feed(d, chunk)
+                var (next, out) = feed(d, chunk)
                 d = next
                 if bytes.len(out) > 0
-                    list.push(parts, bytes.clone(out))
+                    list.push(parts, out)
+
     match finish(d)
         Err(f)   => Err(f)
         Ok(tail) =>
             list.push(parts, bytes.clone(tail))
-            Ok(joined(parts))
+            Ok(joined(var parts))

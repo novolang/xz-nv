@@ -41,6 +41,7 @@
 
 use xzerror
 use xzfilter
+use xzlimits
 use xzrange
 
 // A fault naming a properties byte no model can be built for.
@@ -759,9 +760,37 @@ fn settled(r: XzRange, src: Bytes, off: Int) -> XzRange
 //         Err(e) => println(e.message())
 // ```
 pub fn decompress_alone(data: Bytes, limit: Int) -> Result<Bytes, XzFault> []
+    decompress_alone_with(data, xzlimits.with_dict_limit(
+        xzlimits.with_output_limit(xzlimits.default_limits(), limit), -1))
+
+// Decompress a whole legacy `.lzma` file held in memory, under the
+// limits a caller names.
+//
+// The content is held to `max_output_bytes`: a header that declares
+// more is refused before anything is decoded, and a header that
+// declares nothing is refused when the content passes the limit.  A
+// header whose dictionary is larger than `max_dict_bytes` is refused
+// too.  Both are `XzLimitReached`.
+//
+// ```novo
+// use std.bytes
+// use xzlimits
+// use xzlzma
+//
+// fn main() [io]
+//     match xzlzma.decompress_alone_with(bytes.zeros(13), xzlimits.default_limits())
+//         Ok(b)  => println("${bytes.len(b)}")
+//         Err(e) => println(e.message())
+// ```
+pub fn decompress_alone_with(data: Bytes, l: XzLimits) -> Result<Bytes, XzFault> []
+    let limit = l.max_output_bytes
     match read_alone_header(data)
         Err(f) => Err(f)
         Ok(h)  =>
+            if xzlimits.is_over(h.dict_bytes, l.max_dict_bytes)
+                return Err(xzerror.fault(
+                    XzLimitReached(h.dict_bytes, l.max_dict_bytes),
+                    xzerror.here(-1, 1, xzerror.XZ_LAYER_LZMA)))
             if alone_size_known(h) and limit >= 0 and h.uncompressed_size > limit
                 return Err(xzerror.fault(
                     XzLimitReached(h.uncompressed_size, limit),
@@ -810,20 +839,21 @@ fn initial_cap(h: XzAloneHeader, limit: Int) -> Int
 // A header that declared its size is its own ceiling when that size can
 // still hold one more symbol.  A declared size below that is not a
 // ceiling at all — the room beyond it is what lets the overrun be seen.
-fn grown_capacity(buf: Bytes, produced: Int, h: XzAloneHeader,
-                  limit: Int) -> Result<Int, XzFault> []
+// The output limit is a ceiling the same way: the buffer never grows
+// past the limit and the room for one symbol, and the symbol loop
+// refuses the content once it passes the limit.
+fn grown_capacity(buf: Bytes, produced: Int, h: XzAloneHeader, limit: Int) -> Int []
     let need = produced + XZ_MATCH_LEN_MOST
     if need <= bytes.len(buf)
-        return Ok(bytes.len(buf))
+        return bytes.len(buf)
     var want = bytes.len(buf) * 2
     if want < need
         want = need
     if alone_size_known(h) and h.uncompressed_size < want and h.uncompressed_size >= need
         want = h.uncompressed_size
-    if limit >= 0 and want > limit
-        return Err(xzerror.fault(XzLimitReached(want, limit),
-                                 xzerror.here(-1, produced, xzerror.XZ_LAYER_LZMA)))
-    Ok(want)
+    if limit >= 0 and want > limit + XZ_MATCH_LEN_MOST
+        want = math.max(need, limit + XZ_MATCH_LEN_MOST)
+    want
 
 // The symbol loop of a `.lzma` file.
 fn run_alone(data: Bytes, h: XzAloneHeader, limit: Int,
@@ -855,60 +885,61 @@ fn run_alone(data: Bytes, h: XzAloneHeader, limit: Int,
                     if last.ok and xzrange.is_clean(last)
                         done = true
                 if not done
-                    match grown_capacity(buf, produced, h, limit)
-                        Err(f)   =>
-                            return Err(f)
-                        Ok(want) =>
-                            if want > bytes.len(buf)
-                                // THE BUFFER IS GROWN HERE, in the frame
-                                // that owns the variable.  A `var`
-                                // parameter shares its bytes with its
-                                // caller but not its binding: a callee
-                                // that rebinds one grows nothing the
-                                // caller can see, and the next symbol
-                                // would write into the buffer that was
-                                // thrown away.
-                                var bigger = bytes.zeros(want)
-                                bytes.copy_into(bigger, 0, buf, 0, produced)
-                                buf = bigger
-                            let s = decode_symbol_props(h.props, coder, state, reps, var probs,
-                                                        data, off, var buf, produced)
-                            if s.fault == XZ_SYMBOL_FAULT_BUFFER
-                                // The symbol wanted more room than the
-                                // header declared.
-                                // cov: skip — `grown_capacity` leaves room for the longest match before every symbol
-                                return Err(size_mismatch(h.uncompressed_size, produced))
-                            if s.fault == XZ_SYMBOL_FAULT_DISTANCE
-                                // `decode_symbol` checks a distance against
-                                // the output alone; the dictionary the
-                                // header names is the other half of the
-                                // bound, and it is checked here where it is
-                                // known.
-                                if s.reps.r0 >= h.dict_bytes
-                                    return Err(distance_too_far(s.reps.r0, h.dict_bytes))
-                                return Err(distance_too_far(s.reps.r0, s.produced))
-                            if s.fault == XZ_SYMBOL_FAULT_RANGE
-                                return Err(bad_range(off))
-                            coder = s.coder
-                            state = s.state
-                            reps = s.reps
-                            produced = s.produced
-                            if s.ended
-                                if alone_size_known(h) and produced != h.uncompressed_size
-                                    // The marker ended a stream that had
-                                    // not written everything the header
-                                    // promised: the size and the marker
-                                    // disagree, and the coder is
-                                    // settled either way, so this is
-                                    // the only place the lie shows.
-                                    return Err(size_mismatch(h.uncompressed_size, produced))
-                                done = true
-                            else if alone_size_known(h) and produced > h.uncompressed_size
-                                // The header promised a size and the
-                                // stream has now written past it.  The
-                                // boundary above is the other way to
-                                // disagree.
-                                return Err(size_mismatch(h.uncompressed_size, produced))
+                    let want = grown_capacity(buf, produced, h, limit)
+                    if want > bytes.len(buf)
+                        // THE BUFFER IS GROWN HERE, in the frame
+                        // that owns the variable.  A `var`
+                        // parameter shares its bytes with its
+                        // caller but not its binding: a callee
+                        // that rebinds one grows nothing the
+                        // caller can see, and the next symbol
+                        // would write into the buffer that was
+                        // thrown away.
+                        var bigger = bytes.zeros(want)
+                        bytes.copy_into(bigger, 0, buf, 0, produced)
+                        buf = bigger
+                    let s = decode_symbol_props(h.props, coder, state, reps, var probs,
+                                                data, off, var buf, produced)
+                    if s.fault == XZ_SYMBOL_FAULT_BUFFER
+                        // The symbol wanted more room than the
+                        // header declared.
+                        // cov: skip — `grown_capacity` leaves room for the longest match before every symbol
+                        return Err(size_mismatch(h.uncompressed_size, produced))
+                    if s.fault == XZ_SYMBOL_FAULT_DISTANCE
+                        // `decode_symbol` checks a distance against
+                        // the output alone; the dictionary the
+                        // header names is the other half of the
+                        // bound, and it is checked here where it is
+                        // known.
+                        if s.reps.r0 >= h.dict_bytes
+                            return Err(distance_too_far(s.reps.r0, h.dict_bytes))
+                        return Err(distance_too_far(s.reps.r0, s.produced))
+                    if s.fault == XZ_SYMBOL_FAULT_RANGE
+                        return Err(bad_range(off))
+                    coder = s.coder
+                    state = s.state
+                    reps = s.reps
+                    produced = s.produced
+                    if limit >= 0 and produced > limit
+                        return Err(xzerror.fault(XzLimitReached(produced, limit),
+                                                 xzerror.here(-1, produced,
+                                                              xzerror.XZ_LAYER_LZMA)))
+                    if s.ended
+                        if alone_size_known(h) and produced != h.uncompressed_size
+                            // The marker ended a stream that had
+                            // not written everything the header
+                            // promised: the size and the marker
+                            // disagree, and the coder is
+                            // settled either way, so this is
+                            // the only place the lie shows.
+                            return Err(size_mismatch(h.uncompressed_size, produced))
+                        done = true
+                    else if alone_size_known(h) and produced > h.uncompressed_size
+                        // The header promised a size and the
+                        // stream has now written past it.  The
+                        // boundary above is the other way to
+                        // disagree.
+                        return Err(size_mismatch(h.uncompressed_size, produced))
             let last = settled(coder, data, off)
             if not last.ok
                 // cov: skip — a stream that runs out faults inside the symbol it ran out in, and stopping on a symbol boundary with no flush bytes is what reaching this needs

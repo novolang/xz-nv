@@ -14,7 +14,7 @@ use xzerror
 use xzindex
 
 @test
-fn test_a_fresh_decoder_bounds_the_dictionary_and_not_the_output() [io]
+fn test_a_fresh_decoder_bounds_the_dictionary_and_the_output() [io]
     test.case("nothing in, nothing out, no blocks and no streams")
     let d = xzdec.decoder()
     test.assert(xzdec.total_in(d) == 0)
@@ -27,8 +27,9 @@ fn test_a_fresh_decoder_bounds_the_dictionary_and_not_the_output() [io]
     test.assert(xzdec.dict_limit_of(d) == xzdec.XZ_DICT_LIMIT_DEFAULT)
     test.assert(xzdec.XZ_DICT_LIMIT_DEFAULT == 67108864)
 
-    test.case("and the output is unbounded, because an .xz declares its size")
-    test.assert(xzdec.limit_of(d) == -1)
+    test.case("and the output is held to 1 GiB, which a caller can raise")
+    test.assert(xzdec.limit_of(d) == 1073741824)
+    test.assert(xzdec.limit_of(xzdec.with_limit(d, -1)) == -1)
 
     test.case("neither strictness is on by default")
     test.assert(not xzdec.is_strict_check(d))

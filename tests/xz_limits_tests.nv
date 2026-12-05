@@ -1,0 +1,425 @@
+use std.bytes
+use std.test
+use xzblock
+use xzcheck
+use xzdec
+use xzenc
+use xzerror
+use xzfilter
+use xzindex
+use xzlimits
+use xzlzma
+use xzlzma2
+use xzstream
+
+// The limits a decode holds a file to, at each limit, one byte past it,
+// raised and lowered; streams built by hand so that a block can declare
+// what it likes; every truncation of a small stream; and a seeded loop
+// of mutated streams.
+
+// One stored LZMA2 chunk of `payload`, resetting the dictionary or not.
+fn stored(payload: Bytes, reset: Bool) -> Bytes []
+    var head = bytes.zeros(3)
+    bytes.set_u8(head, 0, 2)
+    if reset
+        bytes.set_u8(head, 0, 1)
+    bytes.set_u8(head, 1, ((bytes.len(payload) - 1) >> 8) & 0xFF)
+    bytes.set_u8(head, 2, (bytes.len(payload) - 1) & 0xFF)
+    head + payload
+
+// A block header that declares `declared` content bytes, or none for
+// `-1`, over one LZMA2 filter.
+fn block_header_of(declared: Int) -> Bytes []
+    let f = match xzfilter.lzma2(16)
+        Ok(x)  => x
+        Err(_) => XzFilter { id: xzfilter.XZ_FILTER_LZMA2, props: bytes.zeros(1) }
+    match xzblock.header_bytes(xzblock.header([f], -1, declared))
+        Ok(b)  => b
+        Err(_) => bytes.zeros(0)
+
+// A whole stream of one block whose body is `chunks` and whose header
+// declares `declared` content bytes, or none for `-1`.  The check is
+// `none`, so the content need not be hashed.
+fn stream_of(chunks: Bytes, declared: Int, content: Int) -> Bytes []
+    let flags = match xzstream.flags(xzcheck.XZ_CHECK_NONE)
+        Ok(x)  => x
+        Err(_) => XzStreamFlags { check: 0 }
+    let header = block_header_of(declared)
+    let body = chunks + bytes.zeros(1)
+    let unpadded = bytes.len(header) + bytes.len(body)
+    let pad = xzvli_pad(unpadded)
+    let index = match xzindex.encode(xzindex.index([xzindex.record(unpadded, content)]))
+        Ok(b)  => b
+        Err(_) => bytes.zeros(0)
+    let footer = match xzstream.footer_bytes(flags, bytes.len(index))
+        Ok(b)  => b
+        Err(_) => bytes.zeros(0)
+    xzstream.header_bytes(flags) + header + body + bytes.zeros(pad) + index + footer
+
+// The padding that brings `n` to a multiple of four.
+fn xzvli_pad(n: Int) -> Int []
+    (4 - n % 4) % 4
+
+// `n` bytes of the letter `c`.
+fn letters(c: Int, n: Int) -> Bytes []
+    var b = bytes.zeros(n)
+    var i = 0
+    while i < n
+        bytes.set_u8(b, i, c)
+        i = i + 1
+
+    b
+
+// The kind name a decode answers, or "ok".
+fn outcome(r: Result<Bytes, XzFault>) -> Str []
+    match r
+        Ok(_)  => "ok"
+        Err(f) => xzerror.kind_name(f.kind)
+
+// The limits with the output bound replaced.
+fn out_limit(n: Int) -> XzLimits []
+    xzlimits.with_output_limit(xzlimits.default_limits(), n)
+
+@test
+fn test_the_default_limits_and_their_setters() [io]
+    let l = xzlimits.default_limits()
+    test.assert(l.max_output_bytes == 1073741824)
+    test.assert(l.max_dict_bytes == 67108864)
+    test.assert(l.max_streams == -1)
+    test.assert(xzlimits.with_dict_limit(l, 4096).max_dict_bytes == 4096)
+    test.assert(xzlimits.with_stream_limit(l, 2).max_streams == 2)
+    test.assert(xzlimits.with_output_limit(l, 7).max_output_bytes == 7)
+    test.assert(xzlimits.is_over(2, 1))
+    test.assert(not xzlimits.is_over(1, 1))
+    test.assert(not xzlimits.is_over(5, -1))
+    let d = xzdec.decoder_with(xzlimits.with_stream_limit(l, 3))
+    test.assert(xzdec.limits_of(d).max_streams == 3)
+    test.assert(xzdec.limit_of(xzdec.decoder()) == 1073741824)
+    test.assert(xzerror.is_limit(XzTooLarge("max_streams", 2)))
+    test.assert(not xzerror.is_corrupt(XzTooLarge("max_streams", 2)))
+    test.assert(xzerror.kind_name(XzTooLarge("max_streams", 2)) == "too-large")
+    let msg = xzerror.describe(xzerror.fault(XzTooLarge("max_streams", 2), xzerror.here(-1, 0, 0)))
+    test.assert(str.contains(msg, "max_streams"))
+
+@test
+fn test_content_at_the_limit_decodes_and_one_byte_past_it_is_refused() [io]
+    // A block that declares its size, from the package's own encoder.
+    let content = letters(0x61, 100000)
+    let s = match xzenc.compress(content)
+        Ok(b)  => b
+        Err(f) =>
+            return test.fail("compress: " + f.message())
+    test.case("a declared size at the limit, past it, raised and lowered")
+    test.assert(outcome(xzdec.decompress_with(s, out_limit(100000))) == "ok")
+    test.assert(outcome(xzdec.decompress_with(s, out_limit(99999))) == "limit-reached")
+    test.assert(outcome(xzdec.decompress_with(s, out_limit(-1))) == "ok")
+    test.assert(outcome(xzdec.decompress_with(s, out_limit(10))) == "limit-reached")
+    test.assert(outcome(xzdec.decompress(s)) == "ok")
+
+    test.case("a block that declares nothing, in stored chunks")
+    let chunks = stored(letters(0x62, 60000), true) + stored(letters(0x63, 40000), false)
+    let open = stream_of(chunks, -1, 100000)
+    match xzdec.decompress_with(open, out_limit(100000))
+        Ok(b)  => test.assert(bytes.len(b) == 100000)
+        Err(f) => test.fail("at the limit: " + f.message())
+    match xzdec.decompress_with(open, out_limit(99999))
+        Ok(_)  => test.fail("one byte past the limit decoded")
+        Err(f) =>
+            match f.kind
+                XzLimitReached(w, a) => test.assert(w == 100000 and a == 99999)
+                _                    => test.fail("one byte past: " + xzerror.kind_name(f.kind))
+
+    test.case("fed in pieces, the refusal comes before the content is held")
+    var d = xzdec.decoder_with(out_limit(50000))
+    var at = 0
+    var out = 0
+    while at < bytes.len(open)
+        let (next, piece) = xzdec.feed(d, bytes.slice(open, at, math.min(at + 1000, bytes.len(open))))
+        d = next
+        out = out + bytes.len(piece)
+        at = at + 1000
+
+    test.assert(out == 0)
+    match xzdec.error(d)
+        Some(f) => test.assert(xzerror.kind_name(f.kind) == "limit-reached")
+        None    => test.fail("a 100,000-byte block passed a 50,000-byte limit")
+
+@test
+fn test_a_small_header_that_declares_a_huge_block_is_refused_at_once() [io]
+    let chunks = stored(letters(0x61, 10), true)
+    let lying = stream_of(chunks, 4398046511104, 10)
+    match xzdec.decompress(lying)
+        Ok(_)  => test.fail("a block declaring 4 TiB decoded")
+        Err(f) =>
+            match f.kind
+                XzLimitReached(w, a) => test.assert(w == 4398046511104 and a == 1073741824)
+                _                    => test.fail(xzerror.kind_name(f.kind))
+
+    test.case("with the limit off the declared size is checked against the content")
+    test.assert(outcome(xzdec.decompress_with(lying, out_limit(-1))) == "size-mismatch")
+
+    test.case("the random-access call holds a block to the same limits")
+    let one = bytes.slice(lying, 12, bytes.len(lying))
+    test.assert(outcome(xzdec.decompress_block(one, 0, -1)) == "limit-reached")
+    test.assert(outcome(xzdec.decompress_block_with(one, 0, out_limit(-1))) == "size-mismatch")
+    let honest = bytes.slice(stream_of(stored(letters(0x61, 3000), true), 3000, 3000), 12, 40000)
+    match xzdec.decompress_block_with(honest, 0, out_limit(3000))
+        Ok(b)  => test.assert(bytes.len(b) == 3000)
+        Err(f) => test.fail("an honest block at its limit: " + f.message())
+    test.assert(outcome(xzdec.decompress_block_with(honest, 0, out_limit(2999))) == "limit-reached")
+    let undeclared = bytes.slice(stream_of(stored(letters(0x61, 3000), true), -1, 3000), 12, 40000)
+    test.assert(outcome(xzdec.decompress_block_with(undeclared, 0, out_limit(2999))) == "limit-reached")
+    test.assert(outcome(xzdec.decompress_block_with(bytes.slice(undeclared, 0, 20), 0,
+                                                    out_limit(-1))) == "truncated")
+    let no_end = block_header_of(-1) + stored(letters(0x61, 3000), true)
+    test.assert(outcome(xzdec.decompress_block_with(no_end, 0, out_limit(-1))) == "truncated")
+
+@test
+fn test_a_dictionary_reset_inside_a_block_keeps_the_content_before_it() [io]
+    // Three stored chunks, the second and third resetting the
+    // dictionary: the content is all three, and all three count
+    // against the limit.
+    let chunks = stored(letters(0x61, 5000), true) + stored(letters(0x62, 5000), true)
+                 + stored(letters(0x63, 5000), true)
+    let s = stream_of(chunks, -1, 15000)
+    match xzdec.decompress(s)
+        Ok(b)  =>
+            test.assert(bytes.len(b) == 15000)
+            test.assert((bytes.byte_at(b, 0) ?? 0) == 0x61)
+            test.assert((bytes.byte_at(b, 7000) ?? 0) == 0x62)
+            test.assert((bytes.byte_at(b, 14999) ?? 0) == 0x63)
+        Err(f) => test.fail("three resets: " + f.message())
+    test.assert(outcome(xzdec.decompress_with(s, out_limit(14999))) == "limit-reached")
+    test.assert(outcome(xzdec.decompress_with(s, out_limit(9999))) == "limit-reached")
+    let one = bytes.slice(s, 12, bytes.len(s))
+    match xzdec.decompress_block(one, 0, -1)
+        Ok(b)  => test.assert(bytes.len(b) == 15000)
+        Err(f) => test.fail("three resets, one block: " + f.message())
+
+@test
+fn test_the_stream_count_and_the_dictionary_are_bounded_too() [io]
+    let s = match xzenc.compress(letters(0x61, 100))
+        Ok(b)  => b
+        Err(f) =>
+            return test.fail("compress: " + f.message())
+    let three = s + s + s
+    let l = xzlimits.with_stream_limit(xzlimits.default_limits(), 2)
+    match xzdec.decompress_with(three, l)
+        Ok(_)  => test.fail("three streams passed a limit of two")
+        Err(f) =>
+            match f.kind
+                XzTooLarge(name, n) => test.assert(name == "max_streams" and n == 3)
+                _                   => test.fail(xzerror.kind_name(f.kind))
+    test.assert(outcome(xzdec.decompress_with(s + s, l)) == "ok")
+    let small_dict = xzlimits.with_dict_limit(xzlimits.default_limits(), 4096)
+    test.assert(outcome(xzdec.decompress_with(s, small_dict)) == "limit-reached")
+
+@test
+fn test_the_streaming_pump_takes_limits() [io]
+    let s = match xzenc.compress(letters(0x61, 5000))
+        Ok(b)  => b
+        Err(f) =>
+            return test.fail("compress: " + f.message())
+    test.assert(outcome(xzdec.read_all_with(Buffer.from_bytes(bytes.to_byte_list(s)),
+                                            out_limit(5000))) == "ok")
+    test.assert(outcome(xzdec.read_all_with(Buffer.from_bytes(bytes.to_byte_list(s)),
+                                            out_limit(4999))) == "limit-reached")
+
+    test.case("a file larger than one read of the pump")
+    var noise = bytes.zeros(200000)
+    var seed = 7
+    var i = 0
+    while i < 200000
+        seed = next_seed(seed)
+        bytes.set_u8(noise, i, seed >> 23)
+        i = i + 1
+
+    let big = match xzenc.compress(noise)
+        Ok(b)  => b
+        Err(f) =>
+            return test.fail("compress: " + f.message())
+    test.assert(bytes.len(big) > 65536)
+    match xzdec.read_all(Buffer.from_bytes(bytes.to_byte_list(big + big)))
+        Ok(b)  => test.assert(bytes.len(b) == 400000)
+        Err(f) => test.fail("two large streams: " + f.message())
+
+@test
+fn test_a_legacy_file_is_held_to_the_limits() [io]
+    // `xz --format=lzma -0` of 1000 letters: no declared size, an end
+    // marker.
+    let lz = bytes.from_hex("5d00000400ffffffffffffffff0030effbbffea3b0ba6caaf7ffff9fec0000") ?? bytes.zeros(0)
+    let l = xzlimits.default_limits()
+    match xzlzma.decompress_alone_with(lz, l)
+        Ok(b)  => test.assert(bytes.len(b) == 1000)
+        Err(f) => test.fail("default limits: " + f.message())
+    test.assert(outcome(xzlzma.decompress_alone_with(lz, out_limit(1000))) == "ok")
+    test.assert(outcome(xzlzma.decompress_alone_with(lz, out_limit(999))) == "limit-reached")
+    test.assert(outcome(xzlzma.decompress_alone_with(lz, out_limit(10))) == "limit-reached")
+    test.assert(outcome(xzlzma.decompress_alone(lz, 1000)) == "ok")
+    test.assert(outcome(xzlzma.decompress_alone(lz, 999)) == "limit-reached")
+    test.assert(outcome(xzlzma.decompress_alone_with(lz, xzlimits.with_dict_limit(l, 4096))) == "limit-reached")
+
+    test.case("a header that declares more than the limit is refused before decoding")
+    var known = bytes.clone(lz)
+    bytes.set_u8(known, 5, 0xE8)
+    bytes.set_u8(known, 6, 0x03)
+    var k = 7
+    while k < 13
+        bytes.set_u8(known, k, 0)
+        k = k + 1
+
+    test.assert(outcome(xzlzma.decompress_alone_with(known, out_limit(1000))) == "ok")
+    test.assert(outcome(xzlzma.decompress_alone_with(known, out_limit(999))) == "limit-reached")
+
+@test
+fn test_every_truncation_of_a_small_stream_is_an_error() [io]
+    let chunks = stored(letters(0x61, 300), true) + stored(letters(0x62, 200), true)
+    let s = match xzenc.compress(letters(0x61, 2000))
+        Ok(b)  => b + stream_of(chunks, -1, 500)
+        Err(f) =>
+            return test.fail("compress: " + f.message())
+    var report = ""
+    var cut = 0
+    while cut < bytes.len(s)
+        let part = bytes.slice(s, 0, cut)
+        match xzdec.decompress(part)
+            Ok(b)  =>
+                if cut != bytes.len(s) - bytes.len(stream_of(chunks, -1, 500))
+                    report = report + "cut at ${cut} decoded to ${bytes.len(b)}\n"
+            Err(_) => ()
+        var d = xzdec.decoder()
+        var i = 0
+        while i < cut
+            let (next, _) = xzdec.feed(d, bytes.slice(part, i, i + 1))
+            d = next
+            i = i + 1
+
+        match xzdec.finish(d)
+            Ok(_)  =>
+                if cut != bytes.len(s) - bytes.len(stream_of(chunks, -1, 500))
+                    report = report + "cut at ${cut} finished byte by byte\n"
+            Err(_) => ()
+        cut = cut + 1
+
+    if report != ""
+        test.fail(report)
+    test.assert(true)
+
+// The next value of a linear congruential generator, kept to 31 bits.
+fn next_seed(x: Int) -> Int []
+    (x * 1103515245 + 12345) % 2147483648
+
+@test
+fn test_mutated_streams_are_answered_with_a_value() [io]
+    // Valid streams changed at random from a fixed seed.  Each decode
+    // either succeeds or answers a fault; none may stop the program,
+    // and none may produce past the limit it was given.
+    let delta = match xzfilter.delta(2)
+        Ok(f)  => f
+        Err(f) =>
+            return test.fail("delta: " + f.message())
+    let lz2 = match xzfilter.lzma2(16)
+        Ok(f)  => f
+        Err(f) =>
+            return test.fail("lzma2: " + f.message())
+    let s0 = match xzenc.settings(1)
+        Ok(s)  => s
+        Err(f) =>
+            return test.fail("settings: " + f.message())
+    let s1 = match xzenc.with_filters(s0, [delta, lz2])
+        Ok(s)  => s
+        Err(f) =>
+            return test.fail("filters: " + f.message())
+    let s2 = match xzenc.with_block_bytes(s1, 4096)
+        Ok(s)  => s
+        Err(f) =>
+            return test.fail("block bytes: " + f.message())
+    var text = bytes.zeros(0)
+    var j = 0
+    while j < 200
+        text = text + bytes.from_str("line ${j} of a text that repeats itself, ${j * 7}\n")
+        j = j + 1
+
+    let a = match xzenc.compress_with(text, s2)
+        Ok(b)  => b
+        Err(f) =>
+            return test.fail("compress: " + f.message())
+    let b = stream_of(stored(letters(0x61, 300), true) + stored(letters(0x62, 300), true), -1, 600)
+    let bases = [a, b, a + b]
+    var seed = 20261205
+    var report = ""
+    var ok = 0
+    var round = 0
+    while round < 3000
+        let base = bases[round % 3]
+        var m = bytes.clone(base)
+        seed = next_seed(seed)
+        let changes = 1 + seed % 4
+        var c = 0
+        while c < changes
+            seed = next_seed(seed)
+            let at = seed % bytes.len(m)
+            seed = next_seed(seed)
+            let kind = seed % 4
+            if kind == 0
+                bytes.set_u8(m, at, seed % 256)
+            else if kind == 1
+                bytes.set_u8(m, at, (bytes.byte_at(m, at) ?? 0) ^ (1 << (seed % 8)))
+            else if kind == 2
+                m = bytes.slice(m, 0, at) + bytes.slice(m, math.min(at + 1 + seed % 16, bytes.len(m)), bytes.len(m))
+            else
+                m = bytes.slice(m, 0, at) + letters(0xFF, 1 + seed % 9) + bytes.slice(m, at, bytes.len(m))
+            if bytes.len(m) == 0
+                m = bytes.zeros(1)
+            c = c + 1
+
+        match xzdec.decompress_with(m, out_limit(20000))
+            Ok(out) =>
+                ok = ok + 1
+                if bytes.len(out) > 20000
+                    report = report + "round ${round} produced ${bytes.len(out)}\n"
+            Err(_)  => ()
+        var d = xzdec.decoder_with(out_limit(20000))
+        var at = 0
+        var n = 0
+        while at < bytes.len(m)
+            seed = next_seed(seed)
+            let end = math.min(at + 1 + seed % 97, bytes.len(m))
+            let (next, piece) = xzdec.feed(d, bytes.slice(m, at, end))
+            d = next
+            n = n + bytes.len(piece)
+            at = end
+
+        if n > 20000
+            report = report + "round ${round} streamed ${n}\n"
+        let one = bytes.slice(m, math.min(12, bytes.len(m)), bytes.len(m))
+        match xzdec.decompress_block_with(one, 0, out_limit(20000))
+            Ok(out) =>
+                if bytes.len(out) > 20000
+                    report = report + "round ${round} block produced ${bytes.len(out)}\n"
+            Err(_)  => ()
+        round = round + 1
+
+    if report != ""
+        test.fail(report)
+    test.assert(ok < 3000)
+
+@test
+fn test_a_chunk_decoded_into_a_buffer_too_small_for_a_match_is_refused() [io]
+    // The chunk decoder over a caller's buffer: a run of one letter is a
+    // literal and then a match, and a buffer of ten bytes holds the
+    // literal and not the match.
+    let s = match xzenc.compress(letters(0x61, 1000))
+        Ok(b)  => b
+        Err(f) =>
+            return test.fail("compress: " + f.message())
+    let body = 12 + xzblock.header_size_from(bytes.byte_at(s, 12) ?? 0)
+    var dict = bytes.zeros(10)
+    var probs = bytes.zeros(65536)
+    var d = match xzlzma2.decoder(var dict, var probs)
+        Ok(x)  => x
+        Err(f) =>
+            return test.fail("decoder: " + f.message())
+    match xzlzma2.decode_chunk(var d, s, body)
+        Ok(_)  => test.fail("a 1000-byte chunk fitted a ten-byte buffer")
+        Err(f) => test.assert(xzerror.kind_name(f.kind) == "buffer-too-small")

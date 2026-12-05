@@ -95,7 +95,8 @@ novo test --isolate tests/xzdec_tests.nv
 
 | Module | Contents |
 | --- | --- |
-| `xzdec` | The decoder: `feed` and `finish`, the two limits, the one-shot `decompress`, `index_of` and `decompress_block` for random access, `read_all` over a stream you supply. |
+| `xzdec` | The decoder: `feed` and `finish`, the limits, the one-shot `decompress`, `index_of` and `decompress_block` for random access, `read_all` over a stream you supply, and a `_with` form of each that takes `XzLimits`. |
+| `xzlimits` | `XzLimits`: the content a decode may produce, the dictionary a block may ask for, and the number of streams, with `default_limits` and a setter for each. |
 | `xzenc` | The encoder: the settings value, `push` and `close`, the one-shot `compress`, and `compress_bound`. |
 | `xzstream` | The stream header and footer, the flags, and the padding between streams. |
 | `xzblock` | The block header, its optional binding sizes, and the unpadded size it contributes to the index. |
@@ -122,9 +123,24 @@ A file charges `[io]`; an in-memory buffer charges nothing.
 
 **You have a whole `.xz` in memory: `xzdec.decompress`.** It buffers, so its
 `Ok` means every block's check, the index and the stream footer all verified.
+It holds the content to 1 GiB.
 
-**The file came from somewhere you do not trust:
-`xzdec.decompress_bounded`.** The same call with both bounds.
+**You need other limits: `xzdec.decompress_with`.** The same call with the
+`XzLimits` you name. `decoder_with`, `read_all_with`, `decompress_block_with`
+and `xzlzma.decompress_alone_with` take them too.
+
+```novo
+use std.bytes
+use xzdec
+use xzlimits
+
+fn main() [io]
+    // Content up to 4 GiB, for a caller that has the memory.
+    let l = xzlimits.with_output_limit(xzlimits.default_limits(), 4294967296)
+    match xzdec.decompress_with(bytes.zeros(12), l)
+        Err(f) => println(f.message())
+        Ok(b)  => println("${bytes.len(b)} byte(s)")
+```
 
 **The bytes arrive in pieces: `xzdec.decoder`, `feed` and `finish`.**
 
@@ -163,11 +179,16 @@ first.
    and a hostile one does not; a block asking for more is `XzLimitReached`
    carrying both numbers, so a caller can raise `xzdec.with_dict_limit`
    deliberately and retry.
-2. **The output bound is a second, separate decision, and it is off by
-   default.** An `.xz` usually declares its uncompressed size — in every block
-   header that carries the field, and in every index record — so a caller who
-   wants to know asks `xzdec.index_of` and gets an answer without decompressing
-   a byte. `xzdec.with_limit` is there for the cases where that is not enough.
+2. **The content is held to 1 GiB by default.** A few hundred kilobytes of
+   `.xz` can stand for gigabytes, so every decoding entry point holds the
+   content to `XzLimits.max_output_bytes`. A block header that declares more
+   than the limit leaves is refused before the block is read, and a block that
+   declares nothing is refused at the first chunk whose declared size would
+   pass the limit. Both are `XzLimitReached`, which `xzerror.is_limit` answers
+   true for. A caller that expects more raises the limit with
+   `xzlimits.with_output_limit` or `xzdec.with_limit`; `-1` turns it off.
+   `xzdec.index_of` answers the declared size without decompressing a byte.
+   `docs/security.md` lists every limit and what a decode costs.
 3. **Four questions, not one.** `xzerror.is_corrupt` says the data is damaged,
    `xzerror.is_incomplete` says more bytes would help, `xzerror.is_limit` says
    this program set a bound the data exceeded, and `xzerror.is_unsupported`
@@ -193,7 +214,8 @@ first.
    recognised by inspection and a damaged one is not detectable at all; its
    size field may say "unknown", in which case nothing in the file says how
    large the content is. `.xz` exists to fix both. A caller with a choice reads
-   `.xz`, and a caller reading `.lzma` passes a bound.
+   `.xz`, and a caller reading `.lzma` passes a bound, or uses
+   `xzlzma.decompress_alone_with`, which holds it to the default limits.
 8. **Content up to the last block boundary has already been verified.** `.xz`
    checks every block, not only the stream. `xzdec.verified_out` is that count
    and `xzdec.total_out` is everything produced.

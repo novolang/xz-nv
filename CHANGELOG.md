@@ -5,6 +5,55 @@ All notable changes to xz-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.2.0 — 2026-12-05
+
+### Changed
+
+- Every decoding entry point holds the content to 1 GiB by default.  A
+  block header that declares more than the limit leaves is refused
+  before the block is read, and a block that declares nothing is
+  refused at the first LZMA2 chunk whose declared size would pass the
+  limit.  The answer is `XzLimitReached(wanted, allowed)`.  A caller
+  that expects more content raises the limit with
+  `xzlimits.with_output_limit` and a `_with` entry point, or with
+  `xzdec.with_limit`; `-1` turns it off.  `decompress_block` holds one
+  block to the same default.
+- A block's content buffer starts at 4 KiB and grows as its chunks
+  ask, so a block costs memory in proportion to its content, not to the
+  dictionary size it names.  Each chunk is decoded once, and `feed`
+  keeps no input of a chunk it has decoded.
+- The decoder reads its input through a cursor, keeps the size of the
+  index as a running sum, and joins its output once, so the time a file
+  takes grows with its length and its content.
+- A dictionary reset inside a block keeps the content before it, and
+  that content counts against the output limit.
+- `xzlzma.decompress_alone` refuses a file when its content passes the
+  limit, and not before.
+- `XzDecoder` holds its limits as one `XzLimits` in place of the
+  `dict_limit` and `limit` fields, and gained fields for its input
+  cursor and the block in progress.  A caller that only passes the value
+  on is not affected.
+- The `novo` floor is `>= 0.26.4`.
+
+### Added
+
+- `xzlimits`: `XzLimits` with `max_output_bytes` (default 1 GiB),
+  `max_dict_bytes` (default 64 MiB) and `max_streams` (default `-1`, no
+  limit); `default_limits`, `with_output_limit`, `with_dict_limit`,
+  `with_stream_limit` and `is_over`.
+- `xzdec.decoder_with`, `limits_of`, `decompress_with`,
+  `decompress_block_with` and `read_all_with`, and
+  `xzlzma.decompress_alone_with`.
+- `XzTooLarge(limit, value)`, for a file with more streams than
+  `max_streams`.  `xzerror.is_limit` answers true for it.
+- `docs/security.md`: where the package takes data from outside, the
+  limits it holds that data to, what a decode costs, and the assessment
+  of 2026-12-05.
+- `tests/xz_limits_tests.nv`: every limit at its value, one past it,
+  raised and turned off; blocks built by hand that declare more than
+  they hold; every truncation of a two-stream file; and a seeded
+  mutation loop of 3000 files.
+
 ## 0.1.2 — 2026-12-02
 
 ### Changed
